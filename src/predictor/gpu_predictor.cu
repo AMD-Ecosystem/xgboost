@@ -204,10 +204,13 @@ __global__ void PredictLeafDeviceKernel(Data data, common::Span<TreeViewVar cons
                                         EncAccessor acc) {
   auto n_rows = data.NumRows();
   bst_idx_t ridx = blockDim.x * blockIdx.x + threadIdx.x;
+  // Construct the loader on every thread of the block before the bounds check, as in
+  // PredictKernel: its shared-memory fill (BlockFill + __syncthreads) is block-cooperative,
+  // and threads that exit early would leave their stride of the buffer uninitialized.
+  Loader loader{std::move(data), use_shared, num_features, n_rows, missing, std::move(acc)};
   if (ridx >= n_rows) {
     return;
   }
-  Loader loader{std::move(data), use_shared, num_features, n_rows, missing, std::move(acc)};
   auto const n_trees = tree_end - tree_begin;
   for (bst_tree_t tree_idx = tree_begin; tree_idx < tree_end; ++tree_idx) {
     auto const& d_tree = d_trees[tree_idx - tree_begin];
