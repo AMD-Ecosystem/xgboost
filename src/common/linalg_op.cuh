@@ -10,18 +10,9 @@
 #include <cstdint>  // for int32_t
 #include <cstdlib>  // for size_t
 #include <tuple>  // for apply
-#if defined(XGBOOST_USE_HIP)
-#include <iterator>
-namespace cuda {
-namespace std {
-using namespace ::std;
-}
-}  // namespace cuda
-#else
 #include <cuda/std/iterator>  // for iterator_traits
 #include <cuda/std/tuple>     // for get
 #include <cuda/std/version>   // for CCCL_MINOR_VERSION
-#endif
 
 #include "cuda_compat.cuh"  // for CUDA compatibility
 #include "cuda_context.cuh"

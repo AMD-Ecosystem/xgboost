@@ -27,6 +27,7 @@
 #include <cub/util_allocator.cuh>  // for CachingDeviceAllocator
 #include <cub/util_device.cuh>     // for CurrentDevice
 #elif defined(XGBOOST_USE_HIP)
+#include "cuda_rt_utils.h"  // for CurrentDevice
 #include "cuda_to_hip.h"
 #include <hipcub/hipcub.hpp>
 #include <hipcub/util_allocator.hpp>

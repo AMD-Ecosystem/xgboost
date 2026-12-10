@@ -8,12 +8,8 @@
 #include <algorithm>
 #include <array>
 #include <cstdlib>
-#if defined(XGBOOST_USE_HIP)
-#include <variant>  // for variant
-#else
 #include <cuda/std/utility>  // for swap
 #include <cuda/std/variant>  // for variant
-#endif
 #include <limits>
 #include <type_traits>
 #include <utility>

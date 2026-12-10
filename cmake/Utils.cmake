@@ -216,6 +216,8 @@ function(xgboost_set_hip_flags target)
   endif (USE_DEVICE_DEBUG)
 
   target_compile_definitions(${target} PRIVATE -DXGBOOST_USE_HIP=1)
+  # Redirects for the libcu++ (cuda/...) and CUB (cub/...) headers, which ROCm doesn't ship.
+  target_include_directories(${target} BEFORE PRIVATE ${xgboost_SOURCE_DIR}/src/common/hip_compat)
   target_include_directories(${target} PRIVATE ${xgboost_SOURCE_DIR}/warp-primitives/include)
 
   set_target_properties(${target} PROPERTIES

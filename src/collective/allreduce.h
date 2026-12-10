@@ -218,7 +218,7 @@ AllreduceV(Context const* ctx, std::vector<T>* data, Fn redop) {
 }
 }  // namespace xgboost::collective
 
-#if defined(XGBOOST_USE_NCCL) && defined(__CUDACC__)
+#if defined(XGBOOST_USE_NCCL) && (defined(__CUDACC__) || defined(__HIPCC__))
 #include "../common/cuda_context.cuh"
 #include "allreduce_v.cuh"  // for gpu_impl::AllreduceV, AllreduceVScratch
 
@@ -410,4 +410,4 @@ AllreduceV(Context const* ctx, dh::device_vector<T>* data, AllreduceVScratch<T>*
   return AllreduceV(ctx, *GlobalCommGroup(), data, scratch, std::forward<Fn>(redop));
 }
 }  // namespace xgboost::collective
-#endif  // defined(XGBOOST_USE_NCCL) && defined(__CUDACC__)
+#endif  // defined(XGBOOST_USE_NCCL) && (defined(__CUDACC__) || defined(__HIPCC__))

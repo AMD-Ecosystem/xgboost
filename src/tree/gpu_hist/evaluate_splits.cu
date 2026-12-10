@@ -6,29 +6,13 @@
 
 #include <algorithm>                   // for max, min
 #include <cstdint>                     // for int32_t
-#if defined(XGBOOST_USE_HIP)
-#include <hipcub/hipcub.hpp>  // for BlockReduce, KeyValuePair, WarpReduce, WarpScan
-
-#include "../../common/cuda_to_hip.h"  // namespace cub = hipcub
-#else
 #include <cub/block/block_reduce.cuh>  // for BlockReduce
 #include <cub/util_type.cuh>           // for KeyValuePair
 #include <cub/warp/warp_reduce.cuh>    // for WarpReduce
 #include <cub/warp/warp_scan.cuh>      // for WarpScan
-#endif
-#if defined(XGBOOST_USE_HIP)
-#include <cmath>       // for isfinite
-#include <functional>  // for plus
-namespace cuda {
-namespace std {
-using namespace ::std;
-}  // namespace std
-}  // namespace cuda
-#else
 #include <cuda/ptx>                    // for get_sreg_laneid
 #include <cuda/std/cmath>              // for isfinite
 #include <cuda/std/functional>         // for plus
-#endif
 #include <limits>                      // for numeric_limits
 
 #include "../../common/categorical.h"     // for CatBitField, UseOneHot

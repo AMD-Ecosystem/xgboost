@@ -6,14 +6,8 @@
 #include <thrust/scan.h>
 
 #include <cassert>
-#if defined(XGBOOST_USE_HIP)
-#include <hipcub/hipcub.hpp>  // NOLINT
-// HIP: no libcu++; map cuda::std onto std (std::pair/tuple are constexpr, so device-callable).
-namespace cuda { namespace std { using namespace ::std; } }
-#else
 #include <cuda/std/tuple>    // for tuple, get, tie
 #include <cuda/std/utility>  // for pair
-#endif
 #include <functional>        // for equal_to
 #include <limits>
 #include <memory>

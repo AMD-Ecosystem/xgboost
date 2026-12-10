@@ -5,14 +5,8 @@
 #include <thrust/iterator/transform_output_iterator.h>  // for transform_output_iterator
 
 #include <algorithm>          // for copy, stable_sort
-#if defined(XGBOOST_USE_HIP)
-#include <iterator>
-#include <tuple>
-namespace cuda { namespace std { using namespace ::std; } }
-#else
 #include <cuda/std/iterator>  // for distance
 #include <cuda/std/tuple>     // for get, make_tuple, tuple
-#endif
 #include <limits>             // for numeric_limits
 #include <numeric>            // for iota
 #include <utility>            // for move

@@ -1,0 +1,3 @@
+#pragma once
+// HIP: rocThrust probes <cuda/std/version> to detect libcu++. Intentionally empty, so it leaves
+// _LIBCUDACXX_* / CCCL_* undefined and rocThrust keeps its non-libcu++ configuration.

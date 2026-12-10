@@ -1,12 +1,7 @@
 /**
  * Copyright 2017-2026, XGBoost Contributors
  */
-#if defined(XGBOOST_USE_HIP)
-#include <utility>
-#include <variant>
-#else
 #include <cuda/std/utility>  // for swap
-#endif
 #include <memory>
 #include <unordered_map>
 

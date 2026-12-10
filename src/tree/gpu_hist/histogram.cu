@@ -4,17 +4,8 @@
 #include <algorithm>             // for min, max
 #include <cstddef>               // for size_t
 #include <cstdint>               // uint32_t, int32_t
-#if defined(XGBOOST_USE_HIP)
-#include <type_traits>  // for alignment_of_v, true_type, false_type
-namespace cuda {
-namespace std {
-using namespace ::std;
-}  // namespace std
-}  // namespace cuda
-#else
 #include <cuda/std/bit>          // for bit_cast
 #include <cuda/std/type_traits>  // for alignment_of_v, true_type, false_type
-#endif
 #include <memory>                // for unique_ptr
 #include <vector>                // for vector
 
@@ -144,7 +135,9 @@ std::size_t HistShmemBytes(std::int32_t device) {
   std::int32_t smem_per_sm = 0, reserved = 0;
   dh::safe_cuda(
       cudaDeviceGetAttribute(&smem_per_sm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, device));
+#if !defined(XGBOOST_USE_HIP)  // AMD GPUs reserve no shared memory (LDS) per block.
   dh::safe_cuda(cudaDeviceGetAttribute(&reserved, cudaDevAttrReservedSharedMemoryPerBlock, device));
+#endif  // !defined(XGBOOST_USE_HIP)
 
   // Each block is additionally charged a fixed driver reservation. Round down to the
   // allocation granularity, otherwise the last block does not fit.
@@ -308,8 +301,10 @@ __global__ __launch_bounds__(
   auto d_node_hist = node_hists[nidx_in_set];
   // With a target-major layout.
   auto gmem_hist = d_node_hist.data() + target_idx * (d_node_hist.size() / n_targets);
+#if !defined(XGBOOST_USE_HIP)
   // hint for PTX: atom.add.u64 -> atom.global.add.u64
   __builtin_assume(__isGlobal(gmem_hist));
+#endif  // !defined(XGBOOST_USE_HIP)
 
   if constexpr (Policy::kSharedMem) {
     // Zero the full storage with vector stores, independently of the word-plane layout.

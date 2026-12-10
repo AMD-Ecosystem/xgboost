@@ -7,13 +7,7 @@
 #include <thrust/iterator/counting_iterator.h>
 #include <thrust/transform_reduce.h>
 
-#if defined(XGBOOST_USE_HIP)
-#include <functional>
-// HIP: no libcu++; map cuda::std onto std (std:: functors/pair/tuple are constexpr, so device-callable).
-namespace cuda { namespace std { using namespace ::std; } }
-#else
 #include <cuda/std/functional>
-#endif
 
 #include "../common/cuda_context.cuh"
 #include "../common/kernel.h"

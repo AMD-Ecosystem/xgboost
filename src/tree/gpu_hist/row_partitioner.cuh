@@ -6,15 +6,10 @@
 #include <array>                                     // for array
 #include <cstddef>                                   // for size_t
 #include <cstdint>                                   // for int32_t, uint32_t
-#if defined(XGBOOST_USE_HIP)
-#include <functional>         // for plus
-#include <hipcub/hipcub.hpp>  // for ScanTileState, TilePrefixCallbackOp, WarpScan
-#else
 #include <cub/agent/single_pass_scan_operators.cuh>  // for ScanTileState, TilePrefixCallbackOp
 #include <cub/block/block_load.cuh>                  // for LoadDirectWarpStriped
 #include <cub/warp/warp_scan.cuh>                    // for WarpScan
 #include <cuda/std/functional>                       // for plus
-#endif
 #include <vector>  // for vector
 
 #if defined(XGBOOST_USE_HIP)

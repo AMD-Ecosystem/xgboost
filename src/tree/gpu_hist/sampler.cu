@@ -10,13 +10,8 @@
 #include <thrust/transform.h>
 #include <thrust/version.h>
 
-#if defined(XGBOOST_USE_HIP)
-#include <functional>  // for plus
-#include <tuple>       // for tuple
-#else
 #include <cuda/std/functional>  // for plus
 #include <cuda/std/tuple>       // for tuple
-#endif
 
 #include "../../common/cuda_compat.cuh"  // for CUDA compatibility
 #include "../../common/nvtx_utils.h"
@@ -28,11 +23,7 @@
 #endif
 
 #include <cstddef>            // for size_t
-#if defined(XGBOOST_USE_HIP)
-#include <iterator>  // for distance
-#else
 #include <cuda/std/iterator>  // for distance
-#endif
 #include <limits>
 #include <type_traits>  // for decay_t
 

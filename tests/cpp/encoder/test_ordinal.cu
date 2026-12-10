@@ -17,7 +17,7 @@ class OrdRecoderTest {
     thrust::device_vector<std::int32_t> ref_sorted_idx(orig_enc.n_total_cats);
     SortNames(policy, orig_enc, dh::ToSpan(ref_sorted_idx));
     auto d_sorted_idx = dh::ToSpan(ref_sorted_idx);
-    ::enc::Recode(policy, orig_enc, d_sorted_idx, new_enc, mapping);
+    ::enc::cuda_impl::Recode(policy, orig_enc, d_sorted_idx, new_enc, mapping);
   }
 };
 }  // namespace

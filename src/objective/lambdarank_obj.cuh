@@ -9,13 +9,7 @@
 #include <cassert>              // for cassert
 #include <cstddef>              // for size_t
 #include <cstdint>              // for uint32_t
-#if defined(XGBOOST_USE_HIP)
-#include <functional>
-// HIP: no libcu++; map cuda::std onto std (std:: functors/pair/tuple are constexpr, so device-callable).
-namespace cuda { namespace std { using namespace ::std; } }
-#else
 #include <cuda/std/functional>  // for greater
-#endif
 #include <tuple>                // for make_tuple, tuple
 
 #include "../common/cuda_compat.cuh"      // for CUDA compatibility

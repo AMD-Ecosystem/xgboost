@@ -13,15 +13,8 @@
 #include <cmath>             // for abs, log2, isinf
 #include <cstddef>           // for size_t
 #include <cstdint>           // for int32_t
-#if defined(XGBOOST_USE_HIP)
-#include <tuple>
-#include <utility>
-// HIP: no libcu++; map cuda::std onto std (std:: functors/pair/tuple are constexpr, so device-callable).
-namespace cuda { namespace std { using namespace ::std; } }
-#else
 #include <cuda/std/tuple>    // for make_tuple, tuple, get
 #include <cuda/std/utility>  // for swap
-#endif
 #include <memory>            // for shared_ptr
 #include <utility>
 

@@ -1,0 +1,3 @@
+#pragma once
+// HIP: redirect libcu++ <cuda/std/variant> to the XGBoost shim.
+#include "../../xgboost_hip_cuda_std.h"

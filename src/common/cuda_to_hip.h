@@ -52,6 +52,7 @@
 
 // Device attributes
 #define cudaDevAttrMultiProcessorCount                      hipDeviceAttributeMultiprocessorCount
+#define cudaDevAttrMaxSharedMemoryPerMultiprocessor         hipDeviceAttributeMaxSharedMemoryPerMultiprocessor
 #define cudaDevAttrMaxSharedMemoryPerBlock                  hipDeviceAttributeMaxSharedMemoryPerBlock
 #define cudaDevAttrMaxSharedMemoryPerBlockOptin             hipDeviceAttributeMaxSharedMemoryPerMultiprocessor
 #define cudaOccupancyMaxActiveBlocksPerMultiprocessor       hipOccupancyMaxActiveBlocksPerMultiprocessor
@@ -96,6 +97,10 @@
 #define cudaMemPoolCreate                                   hipMemPoolCreate
 #define cudaMemPoolSetAccess                                hipMemPoolSetAccess
 #define cudaMemPoolDestroy                                  hipMemPoolDestroy
+#define cudaMemPoolGetAttribute                             hipMemPoolGetAttribute
+#define cudaMemPoolAttrReservedMemCurrent                   hipMemPoolAttrReservedMemCurrent
+#define cudaMemPoolAttrUsedMemCurrent                       hipMemPoolAttrUsedMemCurrent
+#define cudaDeviceGetDefaultMemPool                         hipDeviceGetDefaultMemPool
 
 // Memory allocation types
 #define cudaMemAllocationTypePinned                         hipMemAllocationTypePinned
@@ -162,6 +167,10 @@ namespace hipcub {
 }
 
 namespace cub = hipcub;
+
+#if defined(__HIPCC__)
+#include "hip_compat/xgboost_hip_cuda_std.h"  // for cuda::std, thrust::cuda
+#endif  // defined(__HIPCC__)
 
 #endif
 

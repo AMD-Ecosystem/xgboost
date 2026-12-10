@@ -11,14 +11,8 @@
 #include <algorithm>                   // for max
 #include <cstddef>                     // for size_t
 #include <cstdint>                     // for uint32_t
-#if defined(XGBOOST_USE_HIP)
-#include <hipcub/hipcub.hpp>  // for BlockReduce, BlockScan
-
-#include "../common/cuda_to_hip.h"  // namespace cub = hipcub
-#else
 #include <cub/block/block_reduce.cuh>  // for BlockReduce
 #include <cub/block/block_scan.cuh>    // for BlockScan
-#endif
 #include <optional>                    // for optional
 #include <string>                      // for string
 #include <vector>                      // for vector

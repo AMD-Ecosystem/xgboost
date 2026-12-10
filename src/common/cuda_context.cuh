@@ -1,16 +1,12 @@
 /**
- * Copyright 2022-2023, XGBoost Contributors
+ * Copyright 2022-2026, XGBoost Contributors
  */
 #ifndef XGBOOST_COMMON_CUDA_CONTEXT_CUH_
 #define XGBOOST_COMMON_CUDA_CONTEXT_CUH_
-
-#if defined(XGBOOST_USE_CUDA)
 #include <thrust/execution_policy.h>
-#elif defined(XGBOOST_USE_HIP)
-#include <thrust/system/hip/execution_policy.h>
-#endif
 
-#include "device_helpers.cuh"
+#include "cuda_stream.h"      // for DefaultStream
+#include "device_vector.cuh"  // for XGBCachingDeviceAllocator, XGBDeviceAllocator
 
 namespace xgboost {
 struct CUDAContext {
@@ -20,34 +16,18 @@ struct CUDAContext {
 
  public:
   /**
-   * \brief Caching thrust policy.
+   * @brief Caching thrust policy.
    */
   auto CTP() const {
-#if defined(XGBOOST_USE_CUDA)
-#if THRUST_MAJOR_VERSION >= 2 || defined(XGBOOST_USE_RMM)
-    return thrust::cuda::par_nosync(caching_alloc_).on(dh::DefaultStream());
-#else
-    return thrust::cuda::par(caching_alloc_).on(dh::DefaultStream());
-#endif  // THRUST_MAJOR_VERSION >= 2
-#elif defined(XGBOOST_USE_HIP)
-	return thrust::hip::par_nosync(caching_alloc_).on(dh::DefaultStream());
-#endif
+    return thrust::cuda::par_nosync(caching_alloc_).on(curt::DefaultStream());
   }
   /**
-   * \brief Thrust policy without caching allocator.
+   * @brief Thrust policy without caching allocator.
    */
   auto TP() const {
-#if defined(XGBOOST_USE_CUDA)
-#if THRUST_MAJOR_VERSION >= 2
-    return thrust::cuda::par_nosync(alloc_).on(dh::DefaultStream());
-#else
-    return thrust::cuda::par(alloc_).on(dh::DefaultStream());
-#endif  // THRUST_MAJOR_VERSION >= 2
-#elif defined(XGBOOST_USE_HIP)
-	return thrust::hip::par_nosync(alloc_).on(dh::DefaultStream());
-#endif
+    return thrust::cuda::par_nosync(alloc_).on(curt::DefaultStream());
   }
-  auto Stream() const { return dh::DefaultStream(); }
+  auto Stream() const { return curt::DefaultStream(); }
 };
 }  // namespace xgboost
 #endif  // XGBOOST_COMMON_CUDA_CONTEXT_CUH_

@@ -7,13 +7,7 @@
 #include <algorithm>                               // for transform
 #include <cstddef>                                 // for size_t
 #include <cub/device/device_segmented_reduce.cuh>  // for DeviceSegmentedReduce
-#if defined(XGBOOST_USE_HIP)
-#include <functional>
-// HIP: no libcu++; map cuda::std onto std (std:: functors/pair/tuple are constexpr, so device-callable).
-namespace cuda { namespace std { using namespace ::std; } }
-#else
 #include <cuda/std/functional>                     // for plus
-#endif
 #include <memory>                                  // for shared_ptr
 #include <vector>                                  // for vector
 

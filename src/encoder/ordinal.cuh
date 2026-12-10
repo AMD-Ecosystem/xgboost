@@ -11,63 +11,17 @@
 #include <thrust/iterator/transform_iterator.h>  // for make_transform_iterator
 #include <thrust/sort.h>                         // for sort
 
-#include <cstddef>   // for size_t
-#include <cstdint>   // for int32_t
-#include <sstream>   // for stringstream
-#include <utility>   // for pair, make_pair
-
-#if defined(XGBOOST_USE_CUDA)
+#include <cstddef>           // for size_t
+#include <cstdint>           // for int32_t
 #include <cuda/functional>   // for proclaim_return_type
 #include <cuda/std/utility>  // for make_pair, pair
-#include <cuda/std/variant>  // for get, visit
-#elif defined(XGBOOST_USE_HIP)
-#include <variant>  // for visit, get
-#endif
+#include <cuda/std/variant>  // for get
+#include <sstream>           // for stringstream
 
 #include "../common/cuda_compat.cuh"  // for CUDA compatibility
 #include "../common/device_helpers.cuh"
 #include "ordinal.h"
 #include "types.h"  // for Overloaded
-
-#if defined(XGBOOST_USE_CUDA)
-#define ENC_VISIT cuda::std::visit
-#define ENC_GET cuda::std::get
-#elif defined(XGBOOST_USE_HIP)
-// HIP: std::get and std::visit call __throw_bad_variant_access (host-only). Use std::get_if.
-template <typename T, typename V>
-__device__ __host__ inline T const& EncGet(V const& v) {
-  T const* p = std::get_if<T>(&v);
-  return *p;  // Caller guarantees variant holds T.
-}
-#define ENC_GET ::EncGet  // global namespace so visible inside enc::cuda_impl
-// Index-based dispatch with std::get_if (non-throwing) for visit in device code.
-template <typename V, typename F>
-__device__ inline auto EncVisitDevice(V const& v, F&& f) -> decltype(f(*std::get_if<0>(&v))) {
-  switch (v.index()) {
-    case 0: return f(*std::get_if<0>(&v));
-    case 1: return f(*std::get_if<1>(&v));
-    case 2: return f(*std::get_if<2>(&v));
-    case 3: return f(*std::get_if<3>(&v));
-    case 4: return f(*std::get_if<4>(&v));
-    case 5: return f(*std::get_if<5>(&v));
-    case 6: return f(*std::get_if<6>(&v));
-    case 7: return f(*std::get_if<7>(&v));
-    case 8: return f(*std::get_if<8>(&v));
-    case 9: return f(*std::get_if<9>(&v));
-    case 10: return f(*std::get_if<10>(&v));
-    default: __builtin_unreachable();
-  }
-}
-template <typename V, typename F>
-__device__ inline auto EncVisitImpl(V const& v, F&& f) -> decltype(f(*std::get_if<0>(&v))) {
-  return EncVisitDevice(v, std::forward<F>(f));
-}
-template <typename V, typename F>
-__host__ inline auto EncVisitImpl(V const& v, F&& f) -> decltype(std::visit(std::forward<F>(f), v)) {
-  return std::visit(std::forward<F>(f), v);
-}
-#define ENC_VISIT(visitor, variant) EncVisitImpl(variant, visitor)
-#endif
 
 namespace enc {
 namespace cuda_impl {
@@ -79,9 +33,9 @@ struct SegmentedSearchSortedStrOp {
 
   [[nodiscard]] __device__ std::int32_t operator()(std::int32_t i) const {
     using detail::SearchKey;
-    auto haystack = ENC_GET<CatStrArrayView>(haystack_v.columns[f_idx]);
-    auto needles = ENC_GET<CatStrArrayView>(needles_v.columns[f_idx]);
-
+    auto haystack = cuda::std::get<CatStrArrayView>(haystack_v.columns[f_idx]);
+    auto needles = cuda::std::get<CatStrArrayView>(needles_v.columns[f_idx]);
+    // Get the search key
     auto idx = i - needles_v.feature_segments[f_idx];  // index local to the feature
     auto needle = needles[idx];
 
@@ -115,9 +69,8 @@ struct SegmentedSearchSortedNumOp {
 
   [[nodiscard]] __device__ std::int32_t operator()(std::int32_t i) const {
     using detail::SearchKey;
-    auto haystack = ENC_GET<Span<T const>>(haystack_v.columns[f_idx]);
-    auto needles = ENC_GET<Span<T const>>(needles_v.columns[f_idx]);
-
+    auto haystack = cuda::std::get<Span<T const>>(haystack_v.columns[f_idx]);
+    auto needles = cuda::std::get<Span<T const>>(needles_v.columns[f_idx]);
     // Get the search key
     auto idx = i - needles_v.feature_segments[f_idx];  // index local to the feature
     auto needle = needles[idx];
@@ -154,14 +107,7 @@ struct DftThrustPolicy {
   template <typename T>
   using ThrustAllocator = thrust::device_allocator<T>;
 
-  [[nodiscard]] auto ThrustPolicy() const {
-#if defined(XGBOOST_USE_CUDA)
-    return thrust::cuda::par_nosync;
-#elif defined(XGBOOST_USE_HIP)
-    return thrust::hip::par_nosync;
-#endif
-  }
-
+  [[nodiscard]] auto ThrustPolicy() const { return thrust::cuda::par_nosync; }
   [[nodiscard]] auto Stream() const { return cudaStreamPerThread; }
 };
 }  // namespace cuda_impl
@@ -172,21 +118,15 @@ struct DftThrustPolicy {
  */
 using DftDevicePolicy = Policy<cuda_impl::DftThrustPolicy, detail::DftErrorHandler>;
 
-namespace cuda_impl {
 #if defined(XGBOOST_USE_HIP)
-// Device-callable pair for HIP; std::pair's operator= is host-only and breaks rocprim.
-struct DeviceSortPair {
-  std::int32_t first;
-  std::int32_t second;
-  DeviceSortPair() = default;
-  __device__ __host__ DeviceSortPair(std::int32_t a, std::int32_t b) : first(a), second(b) {}
-  __device__ __host__ DeviceSortPair& operator=(DeviceSortPair const&) = default;
-  __device__ __host__ DeviceSortPair(DeviceSortPair const&) = default;
-};
-#endif
+// HIP: `cuda::std::variant` is `std::variant`, so DeviceColumnsView and HostColumnsView are the
+// same type and these device overloads would redefine the host ones in ordinal.h. Keep them in
+// `cuda_impl`; callers use `enc::cuda_impl::SortNames` / `enc::cuda_impl::Recode`.
+namespace cuda_impl {
+#endif  // defined(XGBOOST_USE_HIP)
 
 /**
- * @brief Sort the categories for the training set (device overload). Returns a list of sorted index.
+ * @brief Sort the categories for the training set. Returns a list of sorted index.
  *
  * @tparam ExecPolicy The @ref Policy class, accepts an error policy and a thrust exec policy.
  *
@@ -195,14 +135,10 @@ struct DeviceSortPair {
  * @param sorted_idx The output sorted index.
  */
 template <typename ExecPolicy>
-inline void SortNames(ExecPolicy const& policy, DeviceColumnsView orig_enc,
-                     Span<std::int32_t> sorted_idx) {
+void SortNames(ExecPolicy const& policy, DeviceColumnsView orig_enc,
+               Span<std::int32_t> sorted_idx) {
   typename ExecPolicy::template ThrustAllocator<char> alloc;
-#if defined(XGBOOST_USE_CUDA)
   auto exec = thrust::cuda::par_nosync(alloc).on(policy.Stream());
-#elif defined(XGBOOST_USE_HIP)
-  auto exec = thrust::hip::par_nosync(alloc).on(policy.Stream());
-#endif
 
   auto n_total_cats = orig_enc.n_total_cats;
   if (static_cast<std::int32_t>(sorted_idx.size()) != orig_enc.n_total_cats) {
@@ -212,15 +148,9 @@ inline void SortNames(ExecPolicy const& policy, DeviceColumnsView orig_enc,
   cuda_impl::SegmentedIota(exec, orig_enc.feature_segments, d_sorted_idx);
 
   // <fidx, sorted_idx>
-#if defined(XGBOOST_USE_CUDA)
   using Pair = cuda::std::pair<std::int32_t, std::int32_t>;
-#elif defined(XGBOOST_USE_HIP)
-  using Pair = DeviceSortPair;
-#endif
-
   using Alloc = typename ExecPolicy::template ThrustAllocator<Pair>;
   thrust::device_vector<Pair, Alloc> keys(n_total_cats);
-#if defined(XGBOOST_USE_CUDA)
   auto key_it = thrust::make_transform_iterator(
       dh::make_counting_iterator(0),
       cuda::proclaim_return_type<Pair>([=] __device__(std::int32_t i) {
@@ -228,18 +158,8 @@ inline void SortNames(ExecPolicy const& policy, DeviceColumnsView orig_enc,
         auto idx = d_sorted_idx[i];
         return cuda::std::make_pair(static_cast<std::int32_t>(seg), idx);
       }));
-#elif defined(XGBOOST_USE_HIP)
-  auto key_it = thrust::make_transform_iterator(
-      dh::make_counting_iterator(0),
-      [=] __device__(std::int32_t i) {
-        auto seg = dh::SegmentId(orig_enc.feature_segments, i);
-        auto idx = d_sorted_idx[i];
-        return Pair(static_cast<std::int32_t>(seg), idx);
-      });
-#endif
   thrust::copy(exec, key_it, key_it + n_total_cats, keys.begin());
 
-#if defined(XGBOOST_USE_CUDA)
   thrust::sort(exec, keys.begin(), keys.end(),
                cuda::proclaim_return_type<bool>([=] __device__(Pair const& l, Pair const& r) {
                  if (l.first == r.first) {  // same feature
@@ -254,39 +174,18 @@ inline void SortNames(ExecPolicy const& policy, DeviceColumnsView orig_enc,
                  }
                  return l.first < r.first;
                }));
-#elif defined(XGBOOST_USE_HIP)
-  thrust::sort(exec, keys.begin(), keys.end(), [=] __device__(Pair const& l, Pair const& r) {
-    if (l.first == r.first) {  // same feature
-      auto const& col = orig_enc.columns[l.first];
-      return ENC_VISIT((Overloaded{[&l, &r](CatStrArrayView const& str) -> bool {
-                                     return str[l.second] < str[r.second];
-                                   },
-                                   [&](auto&& values) {
-                                     return values[l.second] < values[r.second];
-                                   }}),
-                       col);
-    }
-    return l.first < r.first;
-  });
-#endif  // defined(XGBOOST_USE_CUDA)
 
   // Extract the sorted index out from sorted keys.
   auto s_keys = dh::ToSpan(keys);
-#if defined(XGBOOST_USE_CUDA)
   auto it = thrust::make_transform_iterator(
       dh::make_counting_iterator(0),
       cuda::proclaim_return_type<decltype(Pair{}.second)>(
           [=] __device__(std::int32_t i) { return s_keys[i].second; }));
-#elif defined(XGBOOST_USE_HIP)
-  auto it = thrust::make_transform_iterator(
-      thrust::make_counting_iterator(0),
-      [=] __device__(std::int32_t i) { return s_keys[i].second; });
-#endif
   thrust::copy(exec, it, it + sorted_idx.size(), dh::tbegin(sorted_idx));
 }
 
 /**
- * @brief Calculate a mapping for recoding the data given old and new encoding (device overload).
+ * @brief Calculate a mapping for recoding the data given old and new encoding.
  *
  * @tparam ExecPolicy The @ref Policy class, accepts an error policy and a thrust exec policy
  *
@@ -302,11 +201,7 @@ void Recode(ExecPolicy const& policy, DeviceColumnsView orig_enc,
             Span<std::int32_t const> sorted_idx, DeviceColumnsView new_enc,
             Span<std::int32_t> mapping) {
   typename ExecPolicy::template ThrustAllocator<char> alloc;
-#if defined(XGBOOST_USE_CUDA)
   auto exec = thrust::cuda::par_nosync(alloc).on(policy.Stream());
-#elif defined(XGBOOST_USE_HIP)
-  auto exec = thrust::hip::par_nosync(alloc).on(policy.Stream());
-#endif
   detail::BasicChecks(policy, orig_enc, sorted_idx, new_enc, mapping);
   /**
    * Check consistency.
@@ -318,8 +213,8 @@ void Recode(ExecPolicy const& policy, DeviceColumnsView orig_enc,
         if (l_f.index() != r_f.index()) {
           return false;
         }
-        auto l_is_empty = ENC_VISIT([](auto&& arg) { return arg.empty(); }, l_f);
-        auto r_is_empty = ENC_VISIT([](auto&& arg) { return arg.empty(); }, r_f);
+        auto l_is_empty = cuda::std::visit([](auto&& arg) { return arg.empty(); }, l_f);
+        auto r_is_empty = cuda::std::visit([](auto&& arg) { return arg.empty(); }, r_f);
         return l_is_empty == r_is_empty;
       });
   bool valid = thrust::reduce(exec, check_it, check_it + new_enc.Size(), true,
@@ -340,18 +235,18 @@ void Recode(ExecPolicy const& policy, DeviceColumnsView orig_enc,
         auto f_idx = dh::SegmentId(new_enc.feature_segments, i);
         std::int32_t searched_idx{detail::NotFound()};
         auto const& col = orig_enc.columns[f_idx];
-        ENC_VISIT((Overloaded{[&](CatStrArrayView const&) {
-                               auto op = cuda_impl::SegmentedSearchSortedStrOp{
-                                   orig_enc, sorted_idx, new_enc, f_idx};
-                               searched_idx = op(i);
-                             },
-                             [&](auto&& values) {
-                               using T = typename std::decay_t<decltype(values)>::value_type;
-                               auto op = cuda_impl::SegmentedSearchSortedNumOp<T>{
-                                   orig_enc, sorted_idx, new_enc, f_idx};
-                               searched_idx = op(i);
-                             }}),
-                  col);
+        cuda::std::visit(Overloaded{[&](CatStrArrayView const&) {
+                                      auto op = cuda_impl::SegmentedSearchSortedStrOp{
+                                          orig_enc, sorted_idx, new_enc, f_idx};
+                                      searched_idx = op(i);
+                                    },
+                                    [&](auto&& values) {
+                                      using T = typename std::decay_t<decltype(values)>::value_type;
+                                      auto op = cuda_impl::SegmentedSearchSortedNumOp<T>{
+                                          orig_enc, sorted_idx, new_enc, f_idx};
+                                      searched_idx = op(i);
+                                    }},
+                         col);
 
         auto f_sorted_idx = sorted_idx.subspan(
             orig_enc.feature_segments[f_idx],
@@ -389,8 +284,8 @@ void Recode(ExecPolicy const& policy, DeviceColumnsView orig_enc,
 
     std::stringstream name;
     auto const& col = h_columns[f_idx];
-    ENC_VISIT(
-        (Overloaded{[&](CatStrArrayView const& str) {
+    cuda::std::visit(
+        Overloaded{[&](CatStrArrayView const& str) {
                      std::vector<CatCharT> values(str.values.size());
                      std::vector<std::int32_t> offsets(str.offsets.size());
                      thrust::copy_n(dh::tcbegin(str.values), str.values.size(), values.data());
@@ -408,12 +303,19 @@ void Recode(ExecPolicy const& policy, DeviceColumnsView orig_enc,
                      thrust::copy_n(dh::tcbegin(values), values.size(), h_values.data());
                      auto cat = h_values[f_local_idx];
                      name << cat;
-                   }}),
+                   }},
         col);
 
     detail::ReportMissing(policy, name.str(), f_idx);
   }
 }
 
+#if defined(XGBOOST_USE_HIP)
 }  // namespace cuda_impl
+#else
+namespace cuda_impl {
+using enc::Recode;
+using enc::SortNames;
+}  // namespace cuda_impl
+#endif  // defined(XGBOOST_USE_HIP)
 }  // namespace enc

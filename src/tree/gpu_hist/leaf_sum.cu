@@ -6,12 +6,7 @@
 
 #include <cstddef>                                 // for size_t
 #include <cstdint>                                 // for int32_t
-#if defined(XGBOOST_USE_HIP)
-#include "../../common/cuda_to_hip.h"  // namespace cub = hipcub
-#include <hipcub/hipcub.hpp>
-#else
 #include <cub/device/device_segmented_reduce.cuh>  // for DeviceSegmentedReduce
-#endif
 #include <vector>                                  // for vector
 
 #include "../split_evaluator.h"  // for GPUTrainingParam
