@@ -25,7 +25,14 @@ a ROCm development environment Docker container. See
 Install using pip
 =================
 
-Install the ROCm-enabled XGBoost library from the AMD-hosted PyPI (Python Package Index) repository.
+Install the ROCm-enabled XGBoost library using the hash-locked requirements
+file published with the `XGBoost 3.2.0 GitHub release
+<https://github.com/AMD-Ecosystem/xgboost/releases/tag/3.2.0>`__. The file pins
+the XGBoost wheel from the AMD-hosted PyPI (Python Package Index) repository and every
+public dependency to an exact version and SHA-256 hash, so pip installs the same tested
+set of packages on every system.
+
+Choose the requirements file that matches the ROCm version on your system.
 
 .. tab-set::
 
@@ -34,21 +41,24 @@ Install the ROCm-enabled XGBoost library from the AMD-hosted PyPI (Python Packag
 
       .. code-block:: shell
 
-         pip install amd_xgboost --extra-index-url=https://pypi.amd.com/rocm-7.2.3/simple
+         pip install --require-hashes --index-url https://pypi.org/simple \
+            -r https://github.com/AMD-Ecosystem/xgboost/releases/download/3.2.0/requirements-xgboost-rocm-7.2.3.txt
 
    .. tab-item:: ROCm 7.1.1
       :sync: rocm711
 
       .. code-block:: shell
 
-         pip install amd_xgboost --extra-index-url=https://pypi.amd.com/rocm-7.1.1/simple
+         pip install --require-hashes --index-url https://pypi.org/simple \
+            -r https://github.com/AMD-Ecosystem/xgboost/releases/download/3.2.0/requirements-xgboost-rocm-7.1.1.txt
 
    .. tab-item:: ROCm 7.0.2
       :sync: rocm702
 
       .. code-block:: shell
 
-         pip install amd_xgboost --extra-index-url=https://pypi.amd.com/rocm-7.0.2/simple
+         pip install --require-hashes --index-url https://pypi.org/simple \
+            -r https://github.com/AMD-Ecosystem/xgboost/releases/download/3.2.0/requirements-xgboost-rocm-7.0.2.txt
 
 Verify your installation
 ------------------------
@@ -57,13 +67,13 @@ Use ``pip show`` to verify your installation:
 
 .. code-block:: shell
 
-   pip show -v amd_xgboost
+   pip show -v xgboost
 
 .. dropdown:: Example output
 
    .. code-block:: shell-session
 
-      Name: amd_xgboost
+      Name: xgboost
       Version: 3.2.0
       Summary: XGBoost Python Package
       ... [output truncated]
