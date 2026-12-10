@@ -5,7 +5,7 @@
 #include "../common/device_helpers.cuh"  // for ToSpan
 #include "../common/device_vector.cuh"   // for device_vector, XGBDeviceAllocator
 #include "../encoder/ordinal.h"          // for CatCharT
-#include "cat_container.h"               // for EncErrorPolicy (defines XGB_CAT_* when HIP)
+#include "cat_container.h"               // for EncErrorPolicy
 
 namespace xgboost::cuda_impl {
 struct CatStrArray {
@@ -41,7 +41,7 @@ struct ViewToStorageImpl<enc::CatStrArrayView> {
 };
 
 template <typename T>
-struct ViewToStorageImpl<XGB_CAT_SPAN<T const>> {
+struct ViewToStorageImpl<common::Span<T const>> {
   using Type = dh::device_vector<T>;
 };
 
@@ -62,15 +62,10 @@ struct EncThrustPolicy {
 
   [[nodiscard]] auto ThrustPolicy() const {
     dh::XGBCachingDeviceAllocator<char> alloc;
-#if defined(XGBOOST_USE_CUDA)
-        auto exec = thrust::cuda::par_nosync(alloc).on(dh::DefaultStream());
-#elif defined(XGBOOST_USE_HIP)
-    auto exec = thrust::hip::par_nosync(alloc).on(dh::DefaultStream());
-#endif
+    auto exec = thrust::cuda::par_nosync(alloc).on(curt::DefaultStream());
     return exec;
   }
-
-  [[nodiscard]] auto Stream() const { return dh::DefaultStream(); }
+  [[nodiscard]] auto Stream() const { return curt::DefaultStream(); }
 };
 
 using EncPolicyT = enc::Policy<EncErrorPolicy, EncThrustPolicy>;
@@ -78,5 +73,5 @@ using EncPolicyT = enc::Policy<EncErrorPolicy, EncThrustPolicy>;
 inline EncPolicyT EncPolicy = EncPolicyT{};
 
 [[nodiscard]] std::tuple<CatAccessor, dh::DeviceUVector<std::int32_t>> MakeCatAccessor(
-    XGB_CAT_CTX const* ctx, enc::DeviceColumnsView const& new_enc, CatContainer const* orig_cats);
+    Context const* ctx, enc::DeviceColumnsView const& new_enc, CatContainer const* orig_cats);
 }  // namespace xgboost::cuda_impl

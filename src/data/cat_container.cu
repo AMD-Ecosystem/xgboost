@@ -5,9 +5,7 @@
 
 #include <memory>  // for make_unique
 #include <vector>  // for vector
-#include <utility>  // for pair, make_pair
 
-#include "../common/categorical.h"        // include before encoder so <bitset> is parsed in global ns
 #include "../common/cuda_context.cuh"    // for CUDAContext
 #include "../common/device_helpers.cuh"  // for ToSpan
 #include "../common/device_vector.cuh"   // for device_vector
@@ -15,37 +13,23 @@
 #include "../encoder/ordinal.cuh"        // for SortNames
 #include "../encoder/ordinal.h"          // for DictionaryView
 #include "../encoder/types.h"            // for Overloaded
-#include "cat_container.cuh"             // for CatStrArray (includes cat_container.h with XGB_CAT_* for HIP)
+#include "cat_container.cuh"             // for CatStrArray
 #include "cat_container.h"               // for CatContainer
 #include "xgboost/span.h"                // for Span
 
 namespace xgboost {
 namespace cuda_impl {
-
-#if defined(XGBOOST_USE_CUDA)
-  using Pair = cuda::std::pair<std::int32_t, std::int32_t>;
-  using ProclaimReturnType =  cuda::proclaim_return_type<Pair>;
-  #define MakePair = cuda::std::make_pair;
-  #define Visit = cuda::std::visit;
-  #define Get = cuda::std::get;
-#elif defined(XGBOOST_USE_HIP)
-  using Pair = std::pair<std::int32_t, std::int32_t>;
-  using ProclaimReturnType = Pair;
-  // For HIP, use macros to directly call std:: functions
-  #define MakePair std::make_pair 
-  #define Visit std::visit
-  #define Get std::get
-#endif 
-
 struct CatContainerImpl {
   std::vector<ColumnType> columns;
   dh::device_vector<enc::DeviceCatIndexView> columns_v;
+
   template <typename VariantT>
-  void CopyFrom(XGB_CAT_CTX const* ctx, enc::detail::ColumnsViewImpl<VariantT> that) {
+  void CopyFrom(Context const* ctx, enc::detail::ColumnsViewImpl<VariantT> that) {
     this->columns.resize(that.columns.size());
     this->columns_v.resize(that.columns.size());
     CHECK_EQ(this->columns.size(), this->columns_v.size());
     auto stream = ctx->CUDACtx()->Stream();
+
     std::vector<decltype(columns_v)::value_type> h_columns_v(this->columns_v.size());
     for (std::size_t f_idx = 0, n = that.columns.size(); f_idx < n; ++f_idx) {
       auto const& col_v = that.columns[f_idx];
@@ -69,14 +53,14 @@ struct CatContainerImpl {
             }
             // Create the view
             h_columns_v[f_idx].emplace<enc::CatStrArrayView>();
-            auto& col_v = Get<enc::CatStrArrayView>(h_columns_v[f_idx]);
+            auto& col_v = cuda::std::get<enc::CatStrArrayView>(h_columns_v[f_idx]);
             col_v = {dh::ToSpan(col.offsets), dh::ToSpan(col.values)};
           },
           [this, f_idx, &h_columns_v, stream](auto&& values) {
             using T = std::remove_cv_t<typename std::decay_t<decltype(values)>::value_type>;
 
             this->columns[f_idx].template emplace<dh::device_vector<T>>();
-            auto& col = Get<dh::device_vector<T>>(this->columns[f_idx]);
+            auto& col = std::get<dh::device_vector<T>>(this->columns[f_idx]);
 
             col.resize(values.size());
             if (!values.empty()) {
@@ -85,18 +69,18 @@ struct CatContainerImpl {
             }
 
             // Create the view
-            using V = XGB_CAT_SPAN<std::add_const_t<T>>;
+            using V = common::Span<std::add_const_t<T>>;
             h_columns_v[f_idx].emplace<V>();
-            auto& col_v = Get<V>(h_columns_v[f_idx]);
+            auto& col_v = cuda::std::get<V>(h_columns_v[f_idx]);
             col_v = dh::ToSpan(col);
           }};
       auto visit = [&](auto const& col) {
-        using ColT = XGB_CAT_GET_VALUE_T<decltype(col)>;
+        using ColT = common::GetValueT<decltype(col)>;
         if constexpr (std::is_same_v<ColT, enc::HostCatIndexView>) {
-          Visit(dispatch, col);
+          std::visit(dispatch, col);
         } else {
           static_assert(std::is_same_v<ColT, enc::DeviceCatIndexView>);
-          Visit(dispatch, col);
+          cuda::std::visit(dispatch, col);
         }
       };
       visit(col_v);
@@ -122,27 +106,27 @@ struct CatContainerImpl {
                        if (!out_str.offsets.empty()) {
                          dh::safe_cuda(cudaMemcpyAsync(
                              out_str.offsets.data(), thrust::raw_pointer_cast(str.offsets.data()),
-                             XGB_CAT_SPAN{out_str.offsets}.size_bytes(), cudaMemcpyDefault));
+                             common::Span{out_str.offsets}.size_bytes(), cudaMemcpyDefault));
                        }
                        // Values
                        out_str.values.resize(str.values.size());
                        if (!out_str.values.empty()) {
                          dh::safe_cuda(cudaMemcpyAsync(
                              out_str.values.data(), thrust::raw_pointer_cast(str.values.data()),
-                             XGB_CAT_SPAN{out_str.values}.size_bytes(), cudaMemcpyDefault));
+                             common::Span{out_str.values}.size_bytes(), cudaMemcpyDefault));
                        }
                      },
                      [&](auto&& values) {
                        using T0 = decltype(values);
                        using T1 = std::add_const_t<typename std::decay_t<T0>::value_type>;
-                       using Vec = typename cpu_impl::ViewToStorageImpl<XGB_CAT_SPAN<T1>>::Type;
+                       using Vec = typename cpu_impl::ViewToStorageImpl<common::Span<T1>>::Type;
                        out_col.emplace<Vec>();
                        auto& out_vec = std::get<Vec>(out_col);
                        out_vec.resize(values.size());
                        if (!out_vec.empty()) {
                          dh::safe_cuda(cudaMemcpyAsync(
                              out_vec.data(), thrust::raw_pointer_cast(values.data()),
-                             XGB_CAT_SPAN{out_vec}.size_bytes(), cudaMemcpyDefault));
+                             common::Span{out_vec}.size_bytes(), cudaMemcpyDefault));
                        }
                      }},
                  col);
@@ -152,7 +136,7 @@ struct CatContainerImpl {
 };
 
 [[nodiscard]] std::tuple<CatAccessor, dh::DeviceUVector<std::int32_t>> MakeCatAccessor(
-    XGB_CAT_CTX const* ctx, enc::DeviceColumnsView const& new_enc, CatContainer const* orig_cats) {
+    Context const* ctx, enc::DeviceColumnsView const& new_enc, CatContainer const* orig_cats) {
   dh::DeviceUVector<std::int32_t> mapping(new_enc.n_total_cats);
   auto d_sorted_idx = orig_cats->RefSortedIndex(ctx);
   auto orig_enc = orig_cats->DeviceView(ctx);
@@ -168,7 +152,7 @@ CatContainer::CatContainer()  // NOLINT
     : cpu_impl_{std::make_unique<cpu_impl::CatContainerImpl>()},
       cu_impl_{std::make_unique<cuda_impl::CatContainerImpl>()} {}
 
-CatContainer::CatContainer(XGB_CAT_CTX const* ctx, enc::DeviceColumnsView const& df, bool is_ref)
+CatContainer::CatContainer(Context const* ctx, enc::DeviceColumnsView const& df, bool is_ref)
     : CatContainer{} {
   this->is_ref_ = is_ref;
   this->n_total_cats_ = df.n_total_cats;
@@ -194,7 +178,7 @@ CatContainer::CatContainer(XGB_CAT_CTX const* ctx, enc::DeviceColumnsView const&
 
 CatContainer::~CatContainer() = default;
 
-void CatContainer::Copy(XGB_CAT_CTX const* ctx, CatContainer const& that) {
+void CatContainer::Copy(Context const* ctx, CatContainer const& that) {
   if (ctx->IsCPU()) {
     // Pull data to host
     [[maybe_unused]] auto h_view = that.HostView();
@@ -219,7 +203,7 @@ void CatContainer::Copy(XGB_CAT_CTX const* ctx, CatContainer const& that) {
                        col.Copy(str);
 
                        h_columns_v[f_idx].emplace<enc::CatStrArrayView>();
-                       auto& col_v = Get<enc::CatStrArrayView>(h_columns_v[f_idx]);
+                       auto& col_v = cuda::std::get<enc::CatStrArrayView>(h_columns_v[f_idx]);
                        col_v = {dh::ToSpan(col.offsets), dh::ToSpan(col.values)};
                      },
                      [&](auto&& values) {
@@ -228,9 +212,9 @@ void CatContainer::Copy(XGB_CAT_CTX const* ctx, CatContainer const& that) {
                        this->cu_impl_->columns[f_idx].emplace<Vec>();
                        this->cu_impl_->columns[f_idx] = values;
 
-                       using S = XGB_CAT_SPAN<std::add_const_t<T>>;
+                       using S = common::Span<std::add_const_t<T>>;
                        h_columns_v[f_idx].emplace<S>();
-                       auto& col_v = Get<S>(h_columns_v[f_idx]);
+                       auto& col_v = cuda::std::get<S>(h_columns_v[f_idx]);
                        col_v = dh::ToSpan(values);
                      }},
                  col);
@@ -262,7 +246,7 @@ void CatContainer::Copy(XGB_CAT_CTX const* ctx, CatContainer const& that) {
   return this->cu_impl_->columns.size();
 }
 
-void CatContainer::Sort(XGB_CAT_CTX const* ctx) {
+void CatContainer::Sort(Context const* ctx) {
   if (!this->HasCategorical()) {
     return;
   }
@@ -292,7 +276,7 @@ void CatContainer::Sort(XGB_CAT_CTX const* ctx) {
   return this->HostViewImpl();
 }
 
-[[nodiscard]] enc::DeviceColumnsView CatContainer::DeviceView(XGB_CAT_CTX const* ctx) const {
+[[nodiscard]] enc::DeviceColumnsView CatContainer::DeviceView(Context const* ctx) const {
   CHECK(ctx->IsCUDA());
   std::lock_guard guard{device_mu_};
   if (!this->DeviceCanRead()) {
