@@ -10,7 +10,8 @@
 #include <dmlc/omp.h>
 #include <dmlc/parameter.h>
 
-#include <algorithm>  // for equal
+#include <algorithm>  // for equal, any_of
+#include <cstddef>    // for size_t
 #include <cstdint>    // for uint32_t
 #include <memory>
 #include <string>
@@ -20,11 +21,13 @@
 #include "../common/common.h"
 #include "../common/cuda_rt_utils.h"  // for AllVisibleGPUs
 #include "../common/error_msg.h"  // for UnknownDevice, WarnOldSerialization, InplacePredictProxy
-#include "../common/random.h"
+#include "../common/kernel.h"
 #include "../common/threading_utils.h"
 #include "../common/timer.h"
 #include "../data/proxy_dmatrix.h"  // for DMatrixProxy, HostAdapterDispatch
+#include "../predictor/prediction_kernel.h"
 #include "gbtree_model.h"
+#include "random_projection.h"  // for MakeRandomProjection, ProjectGradientKernel
 #include "xgboost/base.h"
 #include "xgboost/data.h"
 #include "xgboost/gbm.h"
@@ -33,7 +36,6 @@
 #include "xgboost/logging.h"
 #include "xgboost/model.h"
 #include "xgboost/objective.h"
-#include "xgboost/predictor.h"
 #include "xgboost/string_view.h"  // for StringView
 #include "xgboost/tree_model.h"   // for RegTree
 #include "xgboost/tree_updater.h"
@@ -82,41 +84,20 @@ bool UpdatersMatched(std::vector<std::string> updater_seq,
                       return name == up->Name();
                     });
 }
+
 }  // namespace
 
-void GBTree::Configure(Args const& cfg) {
-  tparam_.UpdateAllowUnknown(cfg);
-  tree_param_.UpdateAllowUnknown(cfg);
+std::set<std::string> GBTree::Configure(Args const& cfg) {
+  auto used = UpdateAndGetUsedParameters(&tparam_, cfg);
+  used.merge(UpdateAndGetUsedParameters(&dparam_, cfg));
+  used.merge(UpdateAndGetUsedParameters(&tree_param_, cfg));
 
-  model_.Configure(cfg);
+  used.merge(model_.Configure(cfg));
 
   // for the 'update' process_type, move trees into trees_to_update
   if (tparam_.process_type == TreeProcessType::kUpdate) {
     model_.InitTreesToUpdate();
   }
-
-  // configure predictors
-  if (!cpu_predictor_) {
-    cpu_predictor_ = std::unique_ptr<Predictor>(Predictor::Create("cpu_predictor", this->ctx_));
-  }
-  cpu_predictor_->Configure(cfg);
-#if defined(XGBOOST_USE_CUDA) || defined(XGBOOST_USE_HIP)
-  auto n_gpus = curt::AllVisibleGPUs();
-  if (!gpu_predictor_) {
-    gpu_predictor_ = std::unique_ptr<Predictor>(Predictor::Create("gpu_predictor", this->ctx_));
-  }
-  if (n_gpus != 0) {
-    gpu_predictor_->Configure(cfg);
-  }
-#endif  // defined(XGBOOST_USE_CUDA) || defined(XGBOOST_USE_HIP)
-
-#if defined(XGBOOST_USE_SYCL)
-  if (!sycl_predictor_) {
-    sycl_predictor_ =
-      std::unique_ptr<Predictor>(Predictor::Create("sycl_predictor", this->ctx_));
-  }
-  sycl_predictor_->Configure(cfg);
-#endif  // defined(XGBOOST_USE_SYCL)
 
   // `updater` parameter was manually specified
   specified_updater_ =
@@ -135,14 +116,15 @@ void GBTree::Configure(Args const& cfg) {
     updaters_.clear();
     for (auto const& name : up_names) {
       std::unique_ptr<TreeUpdater> up(
-          TreeUpdater::Create(name.c_str(), ctx_, &model_.learner_model_param->task));
+          TreeUpdater::Create(name.c_str(), ctx_, &model_.learner_model_state->task));
       updaters_.push_back(std::move(up));
     }
   }
 
   for (auto& up : updaters_) {
-    up->Configure(cfg);
+    used.merge(up->Configure(cfg));
   }
+  return used;
 }
 
 void GBTreeModel::InitTreesToUpdate() {
@@ -185,37 +167,43 @@ void CopyGradient(Context const* ctx, linalg::Matrix<GradientPair> const* in_gpa
   }
 }
 
-void GBTree::UpdateTreeLeaf(DMatrix const* p_fmat, HostDeviceVector<float> const& predictions,
-                            ObjFunction const* obj, std::int32_t group_idx,
-                            std::vector<HostDeviceVector<bst_node_t>> const& node_position,
-                            TreesOneGroup* p_trees) {
-  CHECK(!updaters_.empty());
-  if (!updaters_.back()->HasNodePosition()) {
-    return;
-  }
-  if (!obj || !obj->Task().UpdateTreeLeaf()) {
-    return;
-  }
-
-  auto& trees = *p_trees;
-  CHECK_EQ(model_.param.num_parallel_tree, trees.size());
-  for (std::size_t tree_idx = 0; tree_idx < trees.size(); ++tree_idx) {
-    auto const& position = node_position[tree_idx];
-    obj->UpdateTreeLeaf(position, p_fmat->Info(), tree_param_.learning_rate / trees.size(),
-                        predictions, group_idx, trees[tree_idx].get());
-  }
+/** Increment the prediction on GPU.
+ *
+ * \param out_predts Prediction for the whole model.
+ * \param predts     Prediction for current tree.
+ * \param tree_w     Tree weight.
+ */
+void GPUDartPredictInc(common::Span<float>, common::Span<float>, float, size_t, bst_group_t,
+                       bst_group_t)
+#if defined(XGBOOST_USE_CUDA) || defined(XGBOOST_USE_HIP)
+    ;  // NOLINT
+#else
+{
+  common::AssertGPUSupport();
 }
+#endif
 
-void GBTree::DoBoost(DMatrix* p_fmat, GradientContainer* in_gpair, PredictionCacheEntry* predt,
-                     ObjFunction const* obj) {
-  if (model_.learner_model_param->IsVectorLeaf()) {
+void GBTree::DoBoost(std::shared_ptr<DMatrix> p_fmat, GradientContainer* in_gpair,
+                     ObjFunction const*) {
+  auto predt = prediction_cache_.Cache(p_fmat, ctx_->Device());
+  if (model_.learner_model_state->IsVectorLeaf()) {
     CHECK(tparam_.tree_method == TreeMethod::kHist || tparam_.tree_method == TreeMethod::kAuto)
         << "Only the hist tree method is supported for building multi-target trees with vector "
            "leaf.";
   }
+  if (tree_param_.multi_projection_ratio < 1.0f) {
+    CHECK(model_.learner_model_state->IsVectorLeaf())
+        << "multi_projection_ratio requires multi_strategy=multi_output_tree.";
+    CHECK(ctx_->IsCPU() || ctx_->IsCUDA())
+        << "multi_projection_ratio supports CPU and CUDA training.";
+    CHECK_EQ(tparam_.updater_seq, ctx_->IsCUDA() ? "grow_gpu_hist" : "grow_quantile_histmaker")
+        << "multi_projection_ratio requires the hist tree method.";
+    CHECK(!tree_param_.HasMonotone())
+        << "Monotonic constraints are not supported with projected gradients.";
+  }
 
   TreesOneIter new_trees;
-  bst_target_t const n_groups = model_.learner_model_param->OutputLength();
+  bst_target_t const n_groups = model_.learner_model_state->OutputLength();
   monitor_.Start("BoostNewTrees");
 
   // Define the categories.
@@ -230,36 +218,42 @@ void GBTree::DoBoost(DMatrix* p_fmat, GradientContainer* in_gpair, PredictionCac
   }
 
   predt->predictions.SetDevice(ctx_->Device());
+  if (predt->predictions.Size() == 0 && p_fmat->Info().num_row_ != 0) {
+    CHECK_EQ(predt->version, 0);
+    predictor::InitOutPredictions(ctx_, p_fmat->Info(), &predt->predictions, model_);
+  }
   auto out = linalg::MakeTensorView(ctx_, &predt->predictions, p_fmat->Info().num_row_,
-                                    model_.learner_model_param->OutputLength());
+                                    model_.learner_model_state->OutputLength());
   CHECK_NE(n_groups, 0);
 
-  // The node position for each row, 1 HDV for each tree in the forest.  Note that the
-  // position is negated if the row is sampled out.
-  std::vector<HostDeviceVector<bst_node_t>> node_position;
+  auto predict_from_node_positions = [&](std::vector<HostDeviceVector<bst_node_t>>& positions,
+                                         TreesOneGroup const& trees,
+                                         linalg::MatrixView<float> out_preds) {
+    CHECK_EQ(positions.size(), trees.size());
+    for (auto& position : positions) {
+      if (out_preds.Shape(0) != 0 && position.Size() != out_preds.Shape(0)) {
+        return false;
+      }
+      position.SetDevice(predt->predictions.Device());
+    }
+    std::vector<RegTree const*> tree_ptrs;
+    tree_ptrs.reserve(trees.size());
+    for (auto const& tree : trees) {
+      tree_ptrs.push_back(tree.get());
+    }
+    common::DispatchKernel<predictor::PredictFromLeafIdsKernel>(ctx_, common::Span{positions},
+                                                                common::Span{tree_ptrs}, out_preds);
+    return true;
+  };
 
-  if (model_.learner_model_param->IsVectorLeaf()) {
-    // Multi-target, vector leaf
+  if (model_.learner_model_state->IsVectorLeaf() ||
+      model_.learner_model_state->OutputLength() == 1u) {
     TreesOneGroup ret;
-    BoostNewTrees(in_gpair, p_fmat, 0, &node_position, &ret);
-    UpdateTreeLeaf(p_fmat, predt->predictions, obj, 0, node_position, &ret);
-    std::size_t num_new_trees = ret.size();
-    new_trees.push_back(std::move(ret));
-    if (updaters_.size() > 0 && num_new_trees == 1 && predt->predictions.Size() > 0 &&
-        updaters_.back()->UpdatePredictionCache(p_fmat, common::Span{node_position}, out)) {
+    BoostNewTrees(in_gpair, p_fmat.get(), 0, &node_position_, &ret);
+    if (predict_from_node_positions(node_position_, ret, out)) {
       predt->Update(1);
     }
-  } else if (model_.learner_model_param->OutputLength() == 1u) {
-    // Single target
-    TreesOneGroup ret;
-    BoostNewTrees(in_gpair, p_fmat, 0, &node_position, &ret);
-    UpdateTreeLeaf(p_fmat, predt->predictions, obj, 0, node_position, &ret);
-    const size_t num_new_trees = ret.size();
     new_trees.push_back(std::move(ret));
-    if (updaters_.size() > 0 && num_new_trees == 1 && predt->predictions.Size() > 0 &&
-        updaters_.back()->UpdatePredictionCache(p_fmat, common::Span{node_position}, out)) {
-      predt->Update(1);
-    }
   } else {
     // Multi-target, scalar leaf
     CHECK_EQ(in_gpair->gpair.Size() % n_groups, 0U)
@@ -267,24 +261,16 @@ void GBTree::DoBoost(DMatrix* p_fmat, GradientContainer* in_gpair, PredictionCac
     GradientContainer tmp;
     tmp.gpair = linalg::Matrix<GradientPair>{
         {in_gpair->gpair.Shape(0), static_cast<std::size_t>(1ul)}, ctx_->Device()};
-    bool update_predict = true;
+    bool cache_updated{true};
     for (bst_target_t gid = 0; gid < n_groups; ++gid) {
-      node_position.clear();
       CopyGradient(ctx_, &in_gpair->gpair, gid, &tmp.gpair);
       TreesOneGroup ret;
-      BoostNewTrees(&tmp, p_fmat, gid, &node_position, &ret);
-      UpdateTreeLeaf(p_fmat, predt->predictions, obj, gid, node_position, &ret);
-      const size_t num_new_trees = ret.size();
-      new_trees.push_back(std::move(ret));
+      BoostNewTrees(&tmp, p_fmat.get(), gid, &node_position_, &ret);
       auto v_predt = out.Slice(linalg::All(), linalg::Range(gid, gid + 1));
-      // random forest doesn't support the prediction cache yet.
-      if (!(updaters_.size() > 0 && predt->predictions.Size() > 0 && num_new_trees == 1 &&
-            updaters_.back()->UpdatePredictionCache(p_fmat, common::Span{node_position},
-                                                    v_predt))) {
-        update_predict = false;
-      }
+      cache_updated = predict_from_node_positions(node_position_, ret, v_predt) && cache_updated;
+      new_trees.push_back(std::move(ret));
     }
-    if (update_predict) {
+    if (cache_updated) {
       predt->Update(1);
     }
   }
@@ -306,8 +292,8 @@ std::vector<RegTree*> GBTree::InitNewTrees(bst_target_t bst_group, TreesOneGroup
           << "Set `process_type` to `update` if you want to update existing "
              "trees.";
       // create new tree
-      std::unique_ptr<RegTree> ptr(new RegTree{this->model_.learner_model_param->LeafLength(),
-                                               this->model_.learner_model_param->num_feature});
+      std::unique_ptr<RegTree> ptr(new RegTree{this->model_.learner_model_state->LeafLength(),
+                                               this->model_.learner_model_state->num_feature});
       new_trees.push_back(ptr.get());
       ret->push_back(std::move(ptr));
     } else if (tparam_.process_type == TreeProcessType::kUpdate) {
@@ -336,40 +322,86 @@ void GBTree::BoostNewTrees(GradientContainer* gpair, DMatrix* p_fmat, int bst_gr
   std::vector<RegTree*> new_trees = this->InitNewTrees(bst_group, ret);
 
   // update the trees
-  auto n_out = model_.learner_model_param->OutputLength() * p_fmat->Info().num_row_;
+  auto n_out = model_.learner_model_state->OutputLength() * p_fmat->Info().num_row_;
   StringView msg{
       "Mismatching size between number of rows from input data and size of gradient vector."};
-  if (!model_.learner_model_param->IsVectorLeaf() && p_fmat->Info().num_row_ != 0) {
+  if (!model_.learner_model_state->IsVectorLeaf() && p_fmat->Info().num_row_ != 0) {
     CHECK_EQ(n_out % gpair->gpair.Size(), 0) << msg;
-  } else if (model_.learner_model_param->IsVectorLeaf()) {
+  } else if (model_.learner_model_state->IsVectorLeaf()) {
     // vector leaf
-    if (!gpair->HasValueGrad()) {
-      CHECK_EQ(gpair->gpair.Size(), n_out) << msg;
-    }
+    CHECK_EQ(gpair->gpair.Size(), n_out) << msg;
   }
 
   out_position->resize(new_trees.size());
+  for (auto& position : *out_position) {
+    // Empty positions tell the updaters that none were written for this tree, for example
+    // `prune` computes them if it runs first. Resizing keeps the memory for the next tree.
+    position.Resize(0);
+  }
+
+  auto n_targets = gpair->gpair.Shape(1);
+  auto n_components = static_cast<std::size_t>(tree_param_.multi_projection_ratio * n_targets);
+  CHECK_GT(n_components, 0) << "multi_projection_ratio must retain at least one target.";
 
   // Rescale learning rate according to the number of trees
   auto lr = tree_param_.learning_rate;
   tree_param_.learning_rate /= static_cast<float>(new_trees.size());
+  if (n_components < n_targets) {
+    gpair->value_gpair = std::move(gpair->gpair);
+    auto full_view = std::as_const(gpair->value_gpair).View(ctx_->Device());
+    gpair->gpair = linalg::Empty<GradientPair>(ctx_, full_view.Shape(0), n_components);
+    // Share one projection across all parallel trees in this boosting round.
+    monitor_.Start("ProjectGradient");
+    auto basis = MakeRandomProjection(ctx_, n_targets, n_components);
+    common::DispatchKernel<ProjectGradientKernel>(ctx_, full_view, basis.View(ctx_->Device()),
+                                                  gpair->gpair.View(ctx_->Device()));
+    monitor_.Stop("ProjectGradient");
+  }
   for (auto& up : updaters_) {
-    up->Update(&tree_param_, gpair, p_fmat,
-               common::Span<HostDeviceVector<bst_node_t>>{*out_position}, new_trees);
+    up->Update(&tree_param_, gpair, p_fmat, common::Span{*out_position}, new_trees);
+  }
+  if (n_components < n_targets) {
+    gpair->gpair = std::exchange(gpair->value_gpair, {});
   }
   tree_param_.learning_rate = lr;
 }
 
 void GBTree::CommitModel(TreesOneIter&& new_trees) {
   monitor_.Start("CommitModel");
-  model_.CommitModel(std::forward<TreesOneIter>(new_trees));
+  auto n_old_trees = model_.trees.size();
+  auto has_tree_weights = !model_.weight_drop.empty();
+  auto dropout_configured = dparam_.HasDropout();
+  auto track_tree_weights = has_tree_weights || dropout_configured;
+  if (track_tree_weights && model_.weight_drop.size() < n_old_trees) {
+    model_.weight_drop.insert(model_.weight_drop.cend(), n_old_trees - model_.weight_drop.size(),
+                              1.0f);
+  }
+  auto n_new_trees = model_.CommitModel(std::forward<TreesOneIter>(new_trees));
+  if (track_tree_weights) {
+    auto num_drop = this->NormalizeTrees(n_new_trees);
+    LOG(INFO) << "drop " << num_drop << " trees, "
+              << "weight = " << model_.weight_drop.back();
+  }
   monitor_.Stop("CommitModel");
 }
 
 void GBTree::LoadConfig(Json const& in) {
-  CHECK_EQ(get<String>(in["name"]), "gbtree");
-  FromJson(in["gbtree_train_param"], &tparam_);
-  FromJson(in["tree_train_param"], &tree_param_);
+  auto name = get<String const>(in["name"]);
+  CHECK(name == "gbtree" || name == "dart")
+      << "Unknown booster name in model JSON: `" << name
+      << "`. Only `gbtree` or legacy `dart` boosters are accepted here.";
+  auto const& config = name == "dart" ? in["gbtree"] : in;
+  FromJson(config["gbtree_train_param"], &tparam_);
+  FromJson(config["tree_train_param"], &tree_param_);
+  auto const& obj = get<Object const>(config);
+  auto it = obj.find("dart_train_param");
+  if (it != obj.cend()) {
+    FromJson(it->second, &dparam_);
+  } else if (name == "dart") {
+    FromJson(in["dart_train_param"], &dparam_);
+  } else {
+    dparam_ = {};
+  }
 
   // Process type cannot be kUpdate from loaded model
   // This would cause all trees to be pushed to trees_to_update
@@ -378,10 +410,10 @@ void GBTree::LoadConfig(Json const& in) {
   std::int32_t const n_gpus = curt::AllVisibleGPUs();
 
   std::vector<Json> updater_seq;
-  if (IsA<Object>(in["updater"])) {
+  if (IsA<Object>(config["updater"])) {
     // before 2.0
     error::WarnOldSerialization();
-    for (auto const& kv : get<Object const>(in["updater"])) {
+    for (auto const& kv : get<Object const>(config["updater"])) {
       auto name = kv.first;
       auto config = kv.second;
       config["name"] = name;
@@ -389,7 +421,7 @@ void GBTree::LoadConfig(Json const& in) {
     }
   } else {
     // after 2.0
-    auto const& j_updaters = get<Array const>(in["updater"]);
+    auto const& j_updaters = get<Array const>(config["updater"]);
     updater_seq = j_updaters;
   }
 
@@ -401,11 +433,11 @@ void GBTree::LoadConfig(Json const& in) {
       name = "grow_quantile_histmaker";
       LOG(WARNING) << "Changing updater from `grow_gpu_hist` to `grow_quantile_histmaker`.";
     }
-    updaters_.emplace_back(TreeUpdater::Create(name, ctx_, &model_.learner_model_param->task));
+    updaters_.emplace_back(TreeUpdater::Create(name, ctx_, &model_.learner_model_state->task));
     updaters_.back()->LoadConfig(config);
   }
 
-  specified_updater_ = get<Boolean>(in["specified_updater"]);
+  specified_updater_ = get<Boolean>(config["specified_updater"]);
 }
 
 void GBTree::SaveConfig(Json* p_out) const {
@@ -413,6 +445,7 @@ void GBTree::SaveConfig(Json* p_out) const {
   out["name"] = String("gbtree");
   out["gbtree_train_param"] = ToJson(tparam_);
   out["tree_train_param"] = ToJson(tree_param_);
+  out["dart_train_param"] = ToJson(dparam_);
 
   // Process type cannot be kUpdate from loaded model
   // This would cause all trees to be pushed to trees_to_update
@@ -437,16 +470,122 @@ void GBTree::SaveConfig(Json* p_out) const {
 }
 
 void GBTree::LoadModel(Json const& in) {
-  CHECK_EQ(get<String>(in["name"]), "gbtree");
-  model_.LoadModel(in["model"]);
+  auto name = get<String const>(in["name"]);
+  CHECK(name == "gbtree" || name == "dart");
+  auto const& model = name == "dart" ? in["gbtree"] : in;
+  model_.LoadModel(model["model"]);
+  auto const& obj = get<Object const>(name == "dart" ? in : model);
+  // Compatibility for older models that stored DART weights beside the tree model.
+  auto it = obj.find("weight_drop");
+  if (it != obj.cend()) {
+    auto const& j_weight_drop = get<Array const>(it->second);
+    model_.weight_drop.resize(j_weight_drop.size());
+    for (size_t i = 0; i < model_.weight_drop.size(); ++i) {
+      model_.weight_drop[i] = get<Number const>(j_weight_drop[i]);
+    }
+  }
+  CHECK_LE(model_.weight_drop.size(), model_.trees.size());
 }
 
 void GBTree::SaveModel(Json* p_out) const {
   auto& out = *p_out;
   out["name"] = String("gbtree");
   out["model"] = Object();
-  auto& model = out["model"];
-  model_.SaveModel(&model);
+  model_.SaveModel(&out["model"]);
+}
+
+std::vector<float> GBTree::DropTrees(bool is_training) {
+  if (!is_training) {
+    return {};
+  }
+  auto dropout_configured =
+      dparam_.rate_drop != 0.0f || dparam_.one_drop || dparam_.skip_drop != 0.0f;
+  if (model_.weight_drop.empty()) {
+    if (!dropout_configured || model_.trees.empty()) {
+      return {};
+    }
+    model_.weight_drop.resize(model_.trees.size(), 1.0f);
+  }
+  idx_drop_.clear();
+
+  std::uniform_real_distribution<> runif(0.0, 1.0);
+  auto& rnd = ctx_->Rng();
+  bool skip = false;
+  if (dparam_.skip_drop > 0.0) {
+    skip = (runif(rnd) < dparam_.skip_drop);
+  }
+  if (skip) {
+    return {};
+  }
+
+  if (dparam_.sample_type == DartSampleType::kWeighted) {
+    bst_float sum_weight = 0.0;
+    for (auto elem : model_.weight_drop) {
+      sum_weight += elem;
+    }
+    for (size_t i = 0; i < model_.weight_drop.size(); ++i) {
+      if (runif(rnd) <
+          dparam_.rate_drop * model_.weight_drop.size() * model_.weight_drop[i] / sum_weight) {
+        idx_drop_.push_back(i);
+      }
+    }
+    if (dparam_.one_drop && idx_drop_.empty() && !model_.weight_drop.empty()) {
+      size_t i = std::discrete_distribution<size_t>(
+          model_.weight_drop.size(), 0., static_cast<double>(model_.weight_drop.size()),
+          [this](double x) -> double { return model_.weight_drop[static_cast<size_t>(x)]; })(rnd);
+      idx_drop_.push_back(i);
+    }
+  } else {
+    for (size_t i = 0; i < model_.weight_drop.size(); ++i) {
+      if (runif(rnd) < dparam_.rate_drop) {
+        idx_drop_.push_back(i);
+      }
+    }
+    if (dparam_.one_drop && idx_drop_.empty() && !model_.weight_drop.empty()) {
+      size_t i = std::uniform_int_distribution<size_t>(0, model_.weight_drop.size() - 1)(rnd);
+      idx_drop_.push_back(i);
+    }
+  }
+
+  if (idx_drop_.empty()) {
+    return {};
+  }
+
+  auto dropped_weights = model_.weight_drop;
+  for (auto idx : idx_drop_) {
+    dropped_weights.at(idx) = 0.0f;
+  }
+  return dropped_weights;
+}
+
+[[nodiscard]] std::size_t GBTree::NormalizeTrees(std::size_t size_new_trees) {
+  CHECK(tree_param_.GetInitialised());
+  // Parallel trees each use eta / num_parallel_tree, so the complete layer uses eta.
+  auto lr = tree_param_.learning_rate;
+  size_t num_drop = idx_drop_.size();
+  if (num_drop == 0) {
+    for (size_t i = 0; i < size_new_trees; ++i) {
+      model_.weight_drop.push_back(1.0);
+    }
+  } else if (dparam_.normalize_type == 1) {
+    float factor = 1.0 / (1.0 + lr);
+    for (auto i : idx_drop_) {
+      model_.weight_drop[i] *= factor;
+    }
+    for (size_t i = 0; i < size_new_trees; ++i) {
+      model_.weight_drop.push_back(factor);
+    }
+  } else {
+    float factor = 1.0 * num_drop / (num_drop + lr);
+    for (auto i : idx_drop_) {
+      model_.weight_drop[i] *= factor;
+    }
+    for (size_t i = 0; i < size_new_trees; ++i) {
+      model_.weight_drop.push_back(1.0 / (num_drop + lr));
+    }
+  }
+  idx_drop_.clear();
+  return num_drop;
 }
 
 void GBTree::Slice(bst_layer_t begin, bst_layer_t end, bst_layer_t step, GradientBooster* out,
@@ -456,13 +595,13 @@ void GBTree::Slice(bst_layer_t begin, bst_layer_t end, bst_layer_t step, Gradien
   auto p_gbtree = dynamic_cast<GBTree*>(out);
   CHECK(p_gbtree);
   GBTreeModel& out_model = p_gbtree->model_;
-  CHECK(this->model_.learner_model_param->Initialized());
+  CHECK(this->model_.learner_model_state->Initialized());
 
   end = end == 0 ? model_.BoostedRounds() : end;
   CHECK_GE(step, 1);
   CHECK_NE(end, begin) << "Empty slice is not allowed.";
 
-  if (step > (end - begin)) {
+  if (end < begin) {
     *out_of_bound = true;
     return;
   }
@@ -473,7 +612,7 @@ void GBTree::Slice(bst_layer_t begin, bst_layer_t end, bst_layer_t step, Gradien
 
   auto const& in_tree_info = this->model_.tree_info.ConstHostVector();
 
-  bst_layer_t n_layers = (end - begin) / step;
+  bst_layer_t n_layers = detail::SliceSize(begin, end, step);
   out_indptr.resize(n_layers + 1, 0);
 
   if (!this->model_.trees_to_update.empty()) {
@@ -500,513 +639,116 @@ void GBTree::Slice(bst_layer_t begin, bst_layer_t end, bst_layer_t step, Gradien
 
   out_model.param.num_trees = out_model.trees.size();
   out_model.param.num_parallel_tree = model_.param.num_parallel_tree;
+  out_model.Cats()->Copy(this->ctx_, *this->model_.Cats());
+
+  p_gbtree->dparam_ = this->dparam_;
+  p_gbtree->idx_drop_.clear();
+  p_gbtree->model_.weight_drop.clear();
+  if (!this->model_.weight_drop.empty()) {
+    detail::SliceTrees(begin, end, step, model_, [&](auto in_tree_idx, auto const&) {
+      p_gbtree->model_.weight_drop.push_back(this->model_.weight_drop.at(in_tree_idx));
+    });
+  }
 }
 
-void GBTree::PredictBatchImpl(DMatrix* p_fmat, PredictionCacheEntry* out_preds, bool is_training,
-                              bst_layer_t layer_begin, bst_layer_t layer_end) const {
+std::vector<bst_ulong> GBTree::PredictBatch(std::shared_ptr<DMatrix> p_fmat,
+                                            HostDeviceVector<float>* out_preds, bool is_training,
+                                            bst_layer_t layer_begin, bst_layer_t layer_end) {
+  auto cache = prediction_cache_.Cache(p_fmat, ctx_->Device());
+  auto const* tree_weights_override = static_cast<std::vector<float> const*>(nullptr);
+  auto dropped_weights = this->DropTrees(is_training);
+  if (!dropped_weights.empty()) {
+    tree_weights_override = &dropped_weights;
+  }
+
+  // Unweighted prediction can reuse a cached prefix of the model output by tracking how many
+  // boosting iterations have already been accumulated in `cache->version`.
+  //
+  // Weighted prediction is used by DART and does not participate in this cache, since tree
+  // weights can change the accumulated output independently of the cached unweighted prefix.
   if (layer_end == 0) {
     layer_end = this->BoostedRounds();
   }
-  if (layer_begin != 0 || layer_end < static_cast<bst_layer_t>(out_preds->version)) {
-    // cache is dropped.
-    out_preds->version = 0;
-  }
-  bool reset = false;
-  if (layer_begin == 0) {
-    layer_begin = out_preds->version;
-  } else {
-    // When begin layer is not 0, the cache is not useful.
-    reset = true;
-  }
-  if (out_preds->predictions.Size() == 0 && p_fmat->Info().num_row_ != 0) {
-    CHECK_EQ(out_preds->version, 0);
+
+  auto cache_version = cache->version;
+  // We can preserve the cache only when:
+  // - prediction is unweighted
+  // - prediction starts from iteration 0, so the result is a cacheable prefix
+  auto preserve_cache = tree_weights_override == nullptr && model_.TreeWeights() == nullptr &&
+                        p_fmat->Info().base_margin_.Empty() && layer_begin == 0;
+  // We can reuse the existing cached prefix only when:
+  // - the result itself is cacheable
+  // - the requested range does not move backwards past the cached version
+  auto reuse_cache = preserve_cache && layer_end >= static_cast<bst_layer_t>(cache_version);
+  // Initialize output when:
+  // - the cached prefix cannot be reused, or
+  // - the cache is valid but still empty
+  auto initialize_output = !reuse_cache || cache_version == 0;
+  auto prediction_begin = reuse_cache ? cache_version : layer_begin;
+
+  if (!reuse_cache) {
+    cache->version = 0;
+    cache_version = 0;
   }
 
-  auto const& predictor = GetPredictor(is_training, &out_preds->predictions, p_fmat);
-  if (out_preds->version == 0) {
-    // out_preds->Size() can be non-zero as it's initialized here before any
+  if (cache->predictions.Size() == 0 && p_fmat->Info().num_row_ != 0) {
+    CHECK_EQ(cache->version, 0);
+  }
+
+  if (initialize_output) {
+    // cache->Size() can be non-zero as it's initialized here before any
     // tree is built at the 0^th iterator.
-    predictor->InitOutPredictions(p_fmat->Info(), &out_preds->predictions, model_);
+    predictor::InitOutPredictions(ctx_, p_fmat->Info(), &cache->predictions, model_);
   }
 
-  auto [tree_begin, tree_end] = detail::LayerToTree(model_, layer_begin, layer_end);
+  auto [tree_begin, tree_end] = detail::LayerToTree(model_, prediction_begin, layer_end);
   CHECK_LE(tree_end, model_.trees.size()) << "Invalid number of trees.";
   if (tree_end > tree_begin) {
-    predictor->PredictBatch(p_fmat, out_preds, model_, tree_begin, tree_end);
+    common::DispatchKernel<predictor::PredictBatchKernel>(ctx_, p_fmat.get(), &cache->predictions,
+                                                          model_, tree_begin, tree_end,
+                                                          tree_weights_override);
   }
-  if (reset) {
-    out_preds->version = 0;
+
+  if (!preserve_cache) {
+    cache->version = 0;
   } else {
-    std::uint32_t delta = layer_end - out_preds->version;
-    out_preds->Update(delta);
+    cache->Update(layer_end - cache_version);
   }
+
+  out_preds->SetDevice(ctx_->Device());
+  out_preds->Resize(cache->predictions.Size());
+  out_preds->Copy(cache->predictions);
+  return {p_fmat->Info().num_row_, model_.learner_model_state->OutputLength()};
 }
 
-void GBTree::PredictBatch(DMatrix* p_fmat, PredictionCacheEntry* out_preds, bool is_training,
-                          bst_layer_t layer_begin, bst_layer_t layer_end) {
-  // dispatch to const function.
-  this->PredictBatchImpl(p_fmat, out_preds, is_training, layer_begin, layer_end);
-}
-
-void GBTree::InplacePredict(std::shared_ptr<DMatrix> p_m, float missing,
-                            PredictionCacheEntry* out_preds, bst_layer_t layer_begin,
-                            bst_layer_t layer_end) const {
+std::vector<bst_ulong> GBTree::InplacePredict(std::shared_ptr<DMatrix> p_m, float missing,
+                                              HostDeviceVector<float>* out_preds,
+                                              bst_layer_t layer_begin,
+                                              bst_layer_t layer_end) const {
   auto [tree_begin, tree_end] = detail::LayerToTree(model_, layer_begin, layer_end);
   CHECK_LE(tree_end, model_.trees.size()) << "Invalid number of trees.";
   if (p_m->Ctx()->Device() != this->ctx_->Device()) {
     error::MismatchedDevices(this->ctx_, p_m->Ctx());
-    CHECK_EQ(out_preds->version, 0);
     auto proxy = std::dynamic_pointer_cast<data::DMatrixProxy>(p_m);
     CHECK(proxy) << error::InplacePredictProxy();
     auto p_fmat = data::CreateDMatrixFromProxy(ctx_, proxy, missing);
-    this->PredictBatchImpl(p_fmat.get(), out_preds, false, layer_begin, layer_end);
-    return;
+    predictor::InitOutPredictions(ctx_, p_fmat->Info(), out_preds, model_);
+    if (tree_end > tree_begin) {
+      common::DispatchKernel<predictor::PredictBatchKernel>(ctx_, p_fmat.get(), out_preds, model_,
+                                                            tree_begin, tree_end, nullptr);
+    }
+    return {p_m->Info().num_row_, model_.learner_model_state->OutputLength()};
   }
 
-  bool known_type = this->ctx_->DispatchDevice(
-      [&, begin = tree_begin, end = tree_end] {
-        return this->cpu_predictor_->InplacePredict(p_m, model_, missing, out_preds, begin, end);
-      },
-      [&, begin = tree_begin, end = tree_end] {
-        return this->gpu_predictor_->InplacePredict(p_m, model_, missing, out_preds, begin, end);
-#if defined(XGBOOST_USE_SYCL)
-      },
-      [&, begin = tree_begin, end = tree_end] {
-        return this->sycl_predictor_->InplacePredict(p_m, model_, missing, out_preds, begin, end);
-#endif  // defined(XGBOOST_USE_SYCL)
-      });
+  bool known_type = common::DispatchKernel<predictor::InplacePredictKernel>(
+      ctx_, p_m, model_, missing, out_preds, tree_begin, tree_end);
   if (!known_type) {
     auto proxy = std::dynamic_pointer_cast<data::DMatrixProxy>(p_m);
     CHECK(proxy) << error::InplacePredictProxy();
     LOG(FATAL) << "Unknown data type for inplace prediction:" << proxy->Adapter().type().name();
   }
+  return {p_m->Info().num_row_, model_.learner_model_state->OutputLength()};
 }
-
-[[nodiscard]] std::unique_ptr<Predictor> const& GBTree::GetPredictor(
-    bool is_training, HostDeviceVector<float> const* out_pred, DMatrix* f_dmat) const {
-  // Data comes from SparsePageDMatrix. Since we are loading data in pages, no need to
-  // prevent data copy.
-  if (f_dmat && !f_dmat->SingleColBlock()) {
-    if (ctx_->IsCPU()) {
-      return cpu_predictor_;
-    } else if (ctx_->IsCUDA()) {
-      common::AssertGPUSupport();
-      CHECK(gpu_predictor_);
-      return gpu_predictor_;
-    } else {
-#if defined(XGBOOST_USE_SYCL)
-      common::AssertSYCLSupport();
-      CHECK(sycl_predictor_);
-      return sycl_predictor_;
-#endif  // defined(XGBOOST_USE_SYCL)
-    }
-  }
-
-  // Data comes from Device DMatrix.
-  auto is_ellpack =
-      f_dmat && f_dmat->PageExists<EllpackPage>() && !f_dmat->PageExists<SparsePage>();
-  // Data comes from device memory, like CuDF or CuPy.
-  auto is_from_device = f_dmat && f_dmat->PageExists<SparsePage>() &&
-                        (*(f_dmat->GetBatches<SparsePage>().begin())).data.DeviceCanRead();
-  auto on_device = is_ellpack || is_from_device;
-
-  // Use GPU Predictor if data is already on device and gpu_id is set.
-  if (on_device && ctx_->IsCUDA()) {
-    common::AssertGPUSupport();
-    CHECK(gpu_predictor_);
-    return gpu_predictor_;
-  }
-
-  // GPU_Hist by default has prediction cache calculated from quantile values,
-  // so GPU Predictor is not used for training dataset.  But when XGBoost
-  // performs continue training with an existing model, the prediction cache is
-  // not available and number of trees doesn't equal zero, the whole training
-  // dataset got copied into GPU for precise prediction.  This condition tries
-  // to avoid such copy by calling CPU Predictor instead.
-  if ((out_pred && out_pred->Size() == 0) && (model_.param.num_trees != 0) &&
-      // FIXME(trivialfis): Implement a better method for testing whether data
-      // is on device after DMatrix refactoring is done.
-      !on_device && is_training) {
-    CHECK(cpu_predictor_);
-    return cpu_predictor_;
-  }
-
-  if (ctx_->IsCPU()) {
-    return cpu_predictor_;
-  } else if (ctx_->IsCUDA()) {
-    common::AssertGPUSupport();
-    CHECK(gpu_predictor_);
-    return gpu_predictor_;
-  } else {
-#if defined(XGBOOST_USE_SYCL)
-      common::AssertSYCLSupport();
-      CHECK(sycl_predictor_);
-      return sycl_predictor_;
-#endif  // defined(XGBOOST_USE_SYCL)
-  }
-
-  return cpu_predictor_;
-}
-
-/** Increment the prediction on GPU.
- *
- * \param out_predts Prediction for the whole model.
- * \param predts     Prediction for current tree.
- * \param tree_w     Tree weight.
- */
-void GPUDartPredictInc(common::Span<float>, common::Span<float>, float, size_t, bst_group_t,
-                       bst_group_t)
-#if defined(XGBOOST_USE_CUDA) || defined(XGBOOST_USE_HIP)
-    ;  // NOLINT
-#else
-{
-  common::AssertGPUSupport();
-}
-#endif
-
-void GPUDartInplacePredictInc(common::Span<float> /*out_predts*/, common::Span<float> /*predts*/,
-                              float /*tree_w*/, size_t /*n_rows*/,
-                              linalg::TensorView<float const, 1> /*base_score*/,
-                              bst_group_t /*n_groups*/, bst_group_t /*group*/)
-#if defined(XGBOOST_USE_CUDA) || defined(XGBOOST_USE_HIP)
-    ;  // NOLINT
-#else
-{
-  common::AssertGPUSupport();
-}
-#endif
-
-
-class Dart : public GBTree {
- public:
-  explicit Dart(LearnerModelParam const* booster_config, Context const* ctx)
-      : GBTree(booster_config, ctx) {}
-
-  void Configure(const Args& cfg) override {
-    GBTree::Configure(cfg);
-    dparam_.UpdateAllowUnknown(cfg);
-  }
-
-  void Slice(int32_t layer_begin, int32_t layer_end, int32_t step,
-             GradientBooster *out, bool* out_of_bound) const final {
-    GBTree::Slice(layer_begin, layer_end, step, out, out_of_bound);
-    if (*out_of_bound) {
-      return;
-    }
-    auto p_dart = dynamic_cast<Dart*>(out);
-    CHECK(p_dart);
-    CHECK(p_dart->weight_drop_.empty());
-    detail::SliceTrees(layer_begin, layer_end, step, model_, [&](auto const& in_it, auto const&) {
-      p_dart->weight_drop_.push_back(this->weight_drop_.at(in_it));
-    });
-  }
-
-  void SaveModel(Json *p_out) const override {
-    auto &out = *p_out;
-    out["name"] = String("dart");
-    out["gbtree"] = Object();
-    GBTree::SaveModel(&(out["gbtree"]));
-
-    std::vector<Json> j_weight_drop(weight_drop_.size());
-    for (size_t i = 0; i < weight_drop_.size(); ++i) {
-      j_weight_drop[i] = Number(weight_drop_[i]);
-    }
-    out["weight_drop"] = Array(std::move(j_weight_drop));
-  }
-  void LoadModel(Json const& in) override {
-    CHECK_EQ(get<String>(in["name"]), "dart");
-    auto const& gbtree = in["gbtree"];
-    GBTree::LoadModel(gbtree);
-
-    auto const& j_weight_drop = get<Array>(in["weight_drop"]);
-    weight_drop_.resize(j_weight_drop.size());
-    for (size_t i = 0; i < weight_drop_.size(); ++i) {
-      weight_drop_[i] = get<Number const>(j_weight_drop[i]);
-    }
-  }
-
-  void LoadConfig(Json const& in) override {
-    CHECK_EQ(get<String>(in["name"]), "dart");
-    auto const& gbtree = in["gbtree"];
-    GBTree::LoadConfig(gbtree);
-    FromJson(in["dart_train_param"], &dparam_);
-  }
-  void SaveConfig(Json* p_out) const override {
-    auto& out = *p_out;
-    out["name"] = String("dart");
-    out["gbtree"] = Object();
-    auto& gbtree = out["gbtree"];
-    GBTree::SaveConfig(&gbtree);
-    out["dart_train_param"] = ToJson(dparam_);
-  }
-
-  // An independent const function to make sure it's thread safe.
-  void PredictBatchImpl(DMatrix* p_fmat, PredictionCacheEntry* p_out_preds, bool training,
-                        bst_layer_t layer_begin, bst_layer_t layer_end) const {
-    CHECK(!this->model_.learner_model_param->IsVectorLeaf()) << "dart" << MTNotImplemented();
-    auto& predictor = this->GetPredictor(training, &p_out_preds->predictions, p_fmat);
-    CHECK(predictor);
-    predictor->InitOutPredictions(p_fmat->Info(), &p_out_preds->predictions,
-                                  model_);
-    p_out_preds->version = 0;
-    auto [tree_begin, tree_end] = detail::LayerToTree(model_, layer_begin, layer_end);
-    auto n_groups = model_.learner_model_param->num_output_group;
-
-    PredictionCacheEntry predts;  // temporary storage for prediction
-    if (!ctx_->IsCPU()) {
-      predts.predictions.SetDevice(ctx_->Device());
-    }
-    predts.predictions.Resize(p_fmat->Info().num_row_ * n_groups, 0);
-    // multi-target is not yet supported.
-    auto layer_trees = [&]() {
-      return model_.param.num_parallel_tree * model_.learner_model_param->OutputLength();
-    };
-    auto const& h_tree_info = this->model_.tree_info.ConstHostVector();
-    for (bst_tree_t i = tree_begin; i < tree_end; i += 1) {
-      if (training && std::binary_search(idx_drop_.cbegin(), idx_drop_.cend(), i)) {
-        continue;
-      }
-
-      CHECK_GE(i, p_out_preds->version);
-      auto version = i / layer_trees();
-      p_out_preds->version = version;
-      predts.predictions.Fill(0);
-      predictor->PredictBatch(p_fmat, &predts, model_, i, i + 1);
-
-      // Multiple the weight to output prediction.
-      auto w = this->weight_drop_.at(i);
-      auto grp_idx = h_tree_info.at(i);
-      CHECK_EQ(p_out_preds->predictions.Size(), predts.predictions.Size());
-
-      size_t n_rows = p_fmat->Info().num_row_;
-      if (predts.predictions.Device().IsCUDA()) {
-        p_out_preds->predictions.SetDevice(predts.predictions.Device());
-        GPUDartPredictInc(p_out_preds->predictions.DeviceSpan(), predts.predictions.DeviceSpan(), w,
-                          n_rows, n_groups, grp_idx);
-      } else {
-        auto &h_out_predts = p_out_preds->predictions.HostVector();
-        auto &h_predts = predts.predictions.ConstHostVector();
-        common::ParallelFor(p_fmat->Info().num_row_, ctx_->Threads(), [&](auto ridx) {
-          const size_t offset = ridx * n_groups + grp_idx;
-          h_out_predts[offset] += (h_predts[offset] * w);
-        });
-      }
-    }
-  }
-
-  void PredictBatch(DMatrix* p_fmat, PredictionCacheEntry* p_out_preds, bool training,
-                    bst_layer_t layer_begin, bst_layer_t layer_end) override {
-    DropTrees(training);
-    this->PredictBatchImpl(p_fmat, p_out_preds, training, layer_begin, layer_end);
-  }
-
-  void InplacePredict(std::shared_ptr<DMatrix> p_fmat, float missing,
-                      PredictionCacheEntry* p_out_preds, bst_layer_t layer_begin,
-                      bst_layer_t layer_end) const override {
-    CHECK(!this->model_.learner_model_param->IsVectorLeaf()) << "dart" << MTNotImplemented();
-    auto [tree_begin, tree_end] = detail::LayerToTree(model_, layer_begin, layer_end);
-    auto n_groups = model_.learner_model_param->num_output_group;
-
-    if (ctx_->Device() != p_fmat->Ctx()->Device()) {
-      error::MismatchedDevices(ctx_, p_fmat->Ctx());
-      auto proxy = std::dynamic_pointer_cast<data::DMatrixProxy>(p_fmat);
-      CHECK(proxy) << error::InplacePredictProxy();
-      auto p_fmat = data::CreateDMatrixFromProxy(ctx_, proxy, missing);
-      this->PredictBatchImpl(p_fmat.get(), p_out_preds, false, layer_begin, layer_end);
-      return;
-    }
-
-    StringView msg{"Unsupported data type for inplace predict."};
-    PredictionCacheEntry predts;
-    if (ctx_->IsCUDA()) {
-      predts.predictions.SetDevice(ctx_->Device());
-    }
-    predts.predictions.Resize(p_fmat->Info().num_row_ * n_groups, 0);
-
-    auto predict_impl = [&](size_t i) {
-      predts.predictions.Fill(0);
-      bool success = this->ctx_->DispatchDevice(
-          [&] {
-            return cpu_predictor_->InplacePredict(p_fmat, model_, missing, &predts, i, i + 1);
-          },
-          [&] {
-            return gpu_predictor_->InplacePredict(p_fmat, model_, missing, &predts, i, i + 1);
-#if defined(XGBOOST_USE_SYCL)
-          },
-          [&] {
-            return sycl_predictor_->InplacePredict(p_fmat, model_, missing, &predts, i, i + 1);
-#endif  // defined(XGBOOST_USE_SYCL)
-          });
-      CHECK(success) << msg;
-    };
-
-    auto const& h_tree_info = this->model_.tree_info.ConstHostVector();
-    // Inplace predict is not used for training, so no need to drop tree.
-    for (bst_tree_t i = tree_begin; i < tree_end; ++i) {
-      predict_impl(i);
-      if (i == tree_begin) {
-        this->ctx_->DispatchDevice(
-            [&] {
-              this->cpu_predictor_->InitOutPredictions(p_fmat->Info(), &p_out_preds->predictions,
-                                                       model_);
-            },
-            [&] {
-              this->gpu_predictor_->InitOutPredictions(p_fmat->Info(), &p_out_preds->predictions,
-                                                       model_);
-#if defined(XGBOOST_USE_SYCL)
-            },
-            [&] {
-              this->sycl_predictor_->InitOutPredictions(p_fmat->Info(), &p_out_preds->predictions,
-                                                        model_);
-#endif  // defined(XGBOOST_USE_SYCL)
-            });
-      }
-      // Multiple the tree weight
-      auto w = this->weight_drop_.at(i);
-      auto group = h_tree_info.at(i);
-      CHECK_EQ(predts.predictions.Size(), p_out_preds->predictions.Size());
-
-      size_t n_rows = p_fmat->Info().num_row_;
-      if (predts.predictions.Device().IsCUDA()) {
-        p_out_preds->predictions.SetDevice(predts.predictions.Device());
-        auto base_score = model_.learner_model_param->BaseScore(predts.predictions.Device());
-        GPUDartInplacePredictInc(p_out_preds->predictions.DeviceSpan(),
-                                 predts.predictions.DeviceSpan(), w, n_rows, base_score, n_groups,
-                                 group);
-      } else {
-        auto base_score = model_.learner_model_param->BaseScore(DeviceOrd::CPU());
-        auto& h_predts = predts.predictions.HostVector();
-        auto& h_out_predts = p_out_preds->predictions.HostVector();
-        CHECK_EQ(base_score.Size(), n_groups);
-        common::ParallelFor(n_rows, ctx_->Threads(), [&](auto ridx) {
-          const size_t offset = ridx * n_groups + group;
-          h_out_predts[offset] += (h_predts[offset] - base_score(group)) * w;
-        });
-      }
-    }
-  }
-
-  void PredictContribution(DMatrix* p_fmat, HostDeviceVector<bst_float>* out_contribs,
-                           bst_layer_t layer_begin, bst_layer_t layer_end,
-                           bool approximate) override {
-    auto [tree_begin, tree_end] = detail::LayerToTree(model_, layer_begin, layer_end);
-    cpu_predictor_->PredictContribution(p_fmat, out_contribs, model_, tree_end, &weight_drop_,
-                                        approximate);
-  }
-
-  void PredictInteractionContributions(DMatrix* p_fmat, HostDeviceVector<float>* out_contribs,
-                                       bst_layer_t layer_begin, bst_layer_t layer_end,
-                                       bool approximate) override {
-    auto [tree_begin, tree_end] = detail::LayerToTree(model_, layer_begin, layer_end);
-    cpu_predictor_->PredictInteractionContributions(p_fmat, out_contribs, model_, tree_end,
-                                                    &weight_drop_, approximate);
-  }
-
- protected:
-  // commit new trees all at once
-  void CommitModel(TreesOneIter&& new_trees) override {
-    auto n_new_trees = model_.CommitModel(std::forward<TreesOneIter>(new_trees));
-    size_t num_drop = NormalizeTrees(n_new_trees);
-    LOG(INFO) << "drop " << num_drop << " trees, "
-              << "weight = " << weight_drop_.back();
-  }
-
-  // Select which trees to drop.
-  void DropTrees(bool is_training) {
-    if (!is_training) {
-      // This function should be thread safe when it's not training.
-      return;
-    }
-    idx_drop_.clear();
-
-    std::uniform_real_distribution<> runif(0.0, 1.0);
-    auto& rnd = common::GlobalRandom();
-    bool skip = false;
-    if (dparam_.skip_drop > 0.0) {
-      skip = (runif(rnd) < dparam_.skip_drop);
-    }
-    // sample some trees to drop
-    if (!skip) {
-      if (dparam_.sample_type == DartSampleType::kWeighted) {
-        bst_float sum_weight = 0.0;
-        for (auto elem : weight_drop_) {
-          sum_weight += elem;
-        }
-        for (size_t i = 0; i < weight_drop_.size(); ++i) {
-          if (runif(rnd) < dparam_.rate_drop * weight_drop_.size() * weight_drop_[i] / sum_weight) {
-            idx_drop_.push_back(i);
-          }
-        }
-        if (dparam_.one_drop && idx_drop_.empty() && !weight_drop_.empty()) {
-          // the expression below is an ugly but MSVC2013-friendly equivalent of
-          // size_t i = std::discrete_distribution<size_t>(weight_drop.begin(),
-          //                                               weight_drop.end())(rnd);
-          size_t i = std::discrete_distribution<size_t>(
-            weight_drop_.size(), 0., static_cast<double>(weight_drop_.size()),
-            [this](double x) -> double {
-              return weight_drop_[static_cast<size_t>(x)];
-            })(rnd);
-          idx_drop_.push_back(i);
-        }
-      } else {
-        for (size_t i = 0; i < weight_drop_.size(); ++i) {
-          if (runif(rnd) < dparam_.rate_drop) {
-            idx_drop_.push_back(i);
-          }
-        }
-        if (dparam_.one_drop && idx_drop_.empty() && !weight_drop_.empty()) {
-          size_t i = std::uniform_int_distribution<size_t>(0, weight_drop_.size() - 1)(rnd);
-          idx_drop_.push_back(i);
-        }
-      }
-    }
-  }
-
-  // set normalization factors
-  std::size_t NormalizeTrees(size_t size_new_trees) {
-    CHECK(tree_param_.GetInitialised());
-    float lr = 1.0 * tree_param_.learning_rate / size_new_trees;
-    size_t num_drop = idx_drop_.size();
-    if (num_drop == 0) {
-      for (size_t i = 0; i < size_new_trees; ++i) {
-        weight_drop_.push_back(1.0);
-      }
-    } else {
-      if (dparam_.normalize_type == 1) {
-        // normalize_type 1
-        float factor = 1.0 / (1.0 + lr);
-        for (auto i : idx_drop_) {
-          weight_drop_[i] *= factor;
-        }
-        for (size_t i = 0; i < size_new_trees; ++i) {
-          weight_drop_.push_back(factor);
-        }
-      } else {
-        // normalize_type 0
-        float factor = 1.0 * num_drop / (num_drop + lr);
-        for (auto i : idx_drop_) {
-          weight_drop_[i] *= factor;
-        }
-        for (size_t i = 0; i < size_new_trees; ++i) {
-          weight_drop_.push_back(1.0 / (num_drop + lr));
-        }
-      }
-    }
-    // reset
-    idx_drop_.clear();
-    return num_drop;
-  }
-
-  // --- data structure ---
-  // training parameter
-  DartTrainParam dparam_;
-  /*! \brief prediction buffer */
-  std::vector<bst_float> weight_drop_;
-  // indexes of dropped trees
-  std::vector<size_t> idx_drop_;
-  // temporal storage for per thread
-  std::vector<RegTree::FVec> thread_temp_;
-};
 
 // register the objective functions
 DMLC_REGISTER_PARAMETER(GBTreeModelParam);
@@ -1015,14 +757,8 @@ DMLC_REGISTER_PARAMETER(DartTrainParam);
 
 XGBOOST_REGISTER_GBM(GBTree, "gbtree")
     .describe("Tree booster, gradient boosted trees.")
-    .set_body([](LearnerModelParam const* booster_config, Context const* ctx) {
+    .set_body([](LearnerModelState const* booster_config, Context const* ctx) {
       auto* p = new GBTree{booster_config, ctx};
-      return p;
-    });
-XGBOOST_REGISTER_GBM(Dart, "dart")
-    .describe("Tree booster, dart.")
-    .set_body([](LearnerModelParam const* booster_config, Context const* ctx) {
-      GBTree* p = new Dart(booster_config, ctx);
       return p;
     });
 }  // namespace xgboost::gbm

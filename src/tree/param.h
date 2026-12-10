@@ -7,14 +7,14 @@
 #ifndef XGBOOST_TREE_PARAM_H_
 #define XGBOOST_TREE_PARAM_H_
 
-#include <algorithm>
+#include <algorithm>  // for copy, any_of
 #include <cmath>
 #include <cstring>
+#include <limits>  // for numeric_limits
 #include <string>
 #include <vector>
 
 #include "../common/linalg_op.h"
-#include "../common/math.h"
 #include "xgboost/linalg.h"
 #include "xgboost/parameter.h"
 
@@ -37,7 +37,7 @@ struct TrainParam : public XGBoostParameter<TrainParam> {
   enum TreeGrowPolicy { kDepthWise = 0, kLossGuide = 1 };
   int grow_policy;
 
-  std::uint32_t max_cat_to_onehot{4};
+  std::uint32_t max_cat_to_onehot{std::numeric_limits<std::uint32_t>::max()};
 
   bst_bin_t max_cat_threshold{64};
 
@@ -63,6 +63,8 @@ struct TrainParam : public XGBoostParameter<TrainParam> {
   float colsample_bylevel;
   // whether to subsample columns during tree construction
   float colsample_bytree;
+  // Fraction of output dimensions used for random-projected vector-leaf split search.
+  float multi_projection_ratio;
   // whether refresh updater needs to update the leaf values
   bool refresh_leaf;
 
@@ -86,16 +88,14 @@ struct TrainParam : public XGBoostParameter<TrainParam> {
     DMLC_DECLARE_FIELD(min_split_loss)
         .set_lower_bound(0.0f)
         .set_default(0.0f)
-        .describe(
-            "Minimum loss reduction required to make a further partition.");
-    DMLC_DECLARE_FIELD(max_depth)
+        .describe("Minimum loss reduction required to make a further partition.");
+    DMLC_DECLARE_FIELD(max_depth).set_lower_bound(0).set_default(6).describe(
+        "Maximum depth of the tree; 0 indicates no limit; a limit is required "
+        "for depthwise policy");
+    DMLC_DECLARE_FIELD(max_leaves)
         .set_lower_bound(0)
-        .set_default(6)
-        .describe(
-            "Maximum depth of the tree; 0 indicates no limit; a limit is required "
-            "for depthwise policy");
-    DMLC_DECLARE_FIELD(max_leaves).set_lower_bound(0).set_default(0).describe(
-        "Maximum number of leaves; 0 indicates no limit.");
+        .set_default(0)
+        .describe("Maximum number of leaves; 0 indicates no limit.");
     DMLC_DECLARE_FIELD(max_bin).set_lower_bound(2).set_default(256).describe(
         "if using histogram-based algorithm, maximum number of bins per feature");
     DMLC_DECLARE_FIELD(grow_policy)
@@ -107,7 +107,7 @@ struct TrainParam : public XGBoostParameter<TrainParam> {
             "i.e. grow depth-wise. 1: favor splitting at nodes with highest loss "
             "change. (cf. LightGBM)");
     DMLC_DECLARE_FIELD(max_cat_to_onehot)
-        .set_default(4)
+        .set_default(std::numeric_limits<std::uint32_t>::max())
         .set_lower_bound(1)
         .describe("Maximum number of categories to use one-hot encoding based split.");
     DMLC_DECLARE_FIELD(max_cat_threshold)
@@ -124,15 +124,14 @@ struct TrainParam : public XGBoostParameter<TrainParam> {
         .set_lower_bound(0.0f)
         .set_default(1.0f)
         .describe("L2 regularization on leaf weight");
-    DMLC_DECLARE_FIELD(reg_alpha)
-        .set_lower_bound(0.0f)
-        .set_default(0.0f)
-        .describe("L1 regularization on leaf weight");
+    DMLC_DECLARE_FIELD(reg_alpha).set_lower_bound(0.0f).set_default(0.0f).describe(
+        "L1 regularization on leaf weight");
     DMLC_DECLARE_FIELD(max_delta_step)
         .set_lower_bound(0.0f)
         .set_default(0.0f)
-        .describe("Maximum delta step we allow each tree's weight estimate to be. "\
-                  "If the value is set to 0, it means there is no constraint");
+        .describe(
+            "Maximum delta step we allow each tree's weight estimate to be. "
+            "If the value is set to 0, it means there is no constraint");
     DMLC_DECLARE_FIELD(subsample)
         .set_range(0.0f, 1.0f)
         .set_default(1.0f)
@@ -157,6 +156,10 @@ struct TrainParam : public XGBoostParameter<TrainParam> {
         .set_range(0.0f, 1.0f)
         .set_default(1.0f)
         .describe("Subsample ratio of columns, resample on each tree construction.");
+    DMLC_DECLARE_FIELD(multi_projection_ratio)
+        .set_range(0.0f, 1.0f)
+        .set_default(1.0f)
+        .describe("Fraction of gradient dimensions retained by random projection.");
     DMLC_DECLARE_FIELD(refresh_leaf)
         .set_default(true)
         .describe("Whether the refresh updater needs to update leaf values.");
@@ -165,11 +168,12 @@ struct TrainParam : public XGBoostParameter<TrainParam> {
         .describe("Constraint of variable monotonicity");
     DMLC_DECLARE_FIELD(interaction_constraints)
         .set_default("")
-        .describe("Constraints for interaction representing permitted interactions."
-                  "The constraints must be specified in the form of a nest list,"
-                  "e.g. [[0, 1], [2, 3, 4]], where each inner list is a group of"
-                  "indices of features that are allowed to interact with each other."
-                  "See tutorial for more information");
+        .describe(
+            "Constraints for interaction representing permitted interactions."
+            "The constraints must be specified in the form of a nest list,"
+            "e.g. [[0, 1], [2, 3, 4]], where each inner list is a group of"
+            "indices of features that are allowed to interact with each other."
+            "See tutorial for more information");
 
     // ------ From cpu quantile histogram -------.
     DMLC_DECLARE_FIELD(sparse_threshold)
@@ -207,132 +211,38 @@ struct TrainParam : public XGBoostParameter<TrainParam> {
     CHECK_GT(n_nodes, 0);
     return n_nodes;
   }
+
+  [[nodiscard]] bool HasMonotone() const {
+    return std::any_of(this->monotone_constraints.cbegin(), this->monotone_constraints.cend(),
+                       [](auto v) { return v != 0; });
+  }
 };
-
-/*! \brief Loss functions */
-
-// functions for L1 cost
-template <typename T1, typename T2>
-XGBOOST_DEVICE inline static T1 ThresholdL1(T1 w, T2 alpha) {
-  if (w > + alpha) {
-    return w - alpha;
-  }
-  if (w < - alpha) {
-    return w + alpha;
-  }
-  return 0.0;
-}
-
-// calculate the cost of loss function
-template <typename TrainingParams, typename T>
-XGBOOST_DEVICE inline T CalcGainGivenWeight(const TrainingParams &p, T sum_grad, T sum_hess, T w) {
-  return -(static_cast<T>(2.0) * sum_grad * w + (sum_hess + p.reg_lambda) * common::Sqr(w));
-}
-
-// calculate weight given the statistics
-template <typename TrainingParams, typename T>
-XGBOOST_DEVICE std::enable_if_t<std::is_floating_point_v<T>, T> CalcWeight(TrainingParams const &p,
-                                                                           T sum_grad, T sum_hess) {
-  if (sum_hess < p.min_child_weight || sum_hess <= 0.0) {
-    return 0.0;
-  }
-  T dw = -ThresholdL1(sum_grad, p.reg_alpha) / (sum_hess + p.reg_lambda);
-  if (p.max_delta_step != 0.0f && ::fabs(dw) > p.max_delta_step) {
-    dw = ::copysign(p.max_delta_step, dw);
-  }
-  return dw;
-}
-
-// calculate the cost of loss function
-template <typename TrainingParams, typename T>
-XGBOOST_DEVICE T CalcGain(TrainingParams const &p, T sum_grad, T sum_hess) {
-  if (sum_hess < p.min_child_weight || sum_hess <= 0.0) {
-    return static_cast<T>(0.0);
-  }
-  if (p.max_delta_step == 0.0f) {
-    if (p.reg_alpha == 0.0f) {
-      return common::Sqr(sum_grad) / (sum_hess + p.reg_lambda);
-    } else {
-      return common::Sqr(ThresholdL1(sum_grad, p.reg_alpha)) / (sum_hess + p.reg_lambda);
-    }
-  } else {
-    T w = CalcWeight(p, sum_grad, sum_hess);
-    T ret = CalcGainGivenWeight(p, sum_grad, sum_hess, w);
-    if (p.reg_alpha == 0.0f) {
-      return ret;
-    } else {
-      return ret + p.reg_alpha * std::abs(w);
-    }
-  }
-}
-
-template <typename TrainingParams,
-          typename StatT, typename T = decltype(StatT().GetHess())>
-XGBOOST_DEVICE inline T CalcGain(const TrainingParams &p, StatT stat) {
-  return CalcGain(p, stat.GetGrad(), stat.GetHess());
-}
-
-// Used in GPU code where GradientPair is used for gradient sum, not GradStats.
-template <typename TrainingParams, typename GpairT>
-XGBOOST_DEVICE inline float CalcWeight(const TrainingParams &p, GpairT sum_grad) {
-  return CalcWeight(p, sum_grad.GetGrad(), sum_grad.GetHess());
-}
-
-/**
- * @brief multi-target weight, calculated with learning rate.
- */
-inline void CalcWeight(TrainParam const &p, linalg::VectorView<GradientPairPrecise const> grad_sum,
-                       float eta, linalg::VectorView<float> out_w) {
-  for (bst_target_t t = 0, n_targets = out_w.Size(); t < n_targets; ++t) {
-    out_w(t) = CalcWeight(p, grad_sum(t).GetGrad(), grad_sum(t).GetHess()) * eta;
-  }
-}
-
-/**
- * @brief multi-target weight
- */
-inline void CalcWeight(TrainParam const &p, linalg::VectorView<GradientPairPrecise const> grad_sum,
-                       linalg::VectorView<float> out_w) {
-  return CalcWeight(p, grad_sum, 1.0f, out_w);
-}
-
-inline double CalcGainGivenWeight(TrainParam const &p,
-                                  linalg::VectorView<GradientPairPrecise const> sum_grad,
-                                  linalg::VectorView<float const> weight) {
-  double gain{0};
-  for (bst_target_t t = 0, n_targets = weight.Size(); t < n_targets; ++t) {
-    gain += -weight(t) * ThresholdL1(sum_grad(t).GetGrad(), p.reg_alpha);
-  }
-  return gain;
-}
 
 /*! \brief core statistics used for tree construction */
 struct XGBOOST_ALIGNAS(16) GradStats {
   using GradType = double;
   /*! \brief sum gradient statistics */
-  GradType sum_grad { 0 };
+  GradType sum_grad{0};
   /*! \brief sum hessian statistics */
-  GradType sum_hess { 0 };
+  GradType sum_hess{0};
 
  public:
   [[nodiscard]] XGBOOST_DEVICE GradType GetGrad() const { return sum_grad; }
   [[nodiscard]] XGBOOST_DEVICE GradType GetHess() const { return sum_hess; }
 
-  friend std::ostream& operator<<(std::ostream& os, GradStats s) {
+  friend std::ostream &operator<<(std::ostream &os, GradStats s) {
     os << s.GetGrad() << "/" << s.GetHess();
     return os;
   }
 
   XGBOOST_DEVICE GradStats() {
-    static_assert(sizeof(GradStats) == 16,
-                  "Size of GradStats is not 16 bytes.");
+    static_assert(sizeof(GradStats) == 16, "Size of GradStats is not 16 bytes.");
   }
 
   template <typename GpairT>
   XGBOOST_DEVICE explicit GradStats(const GpairT &sum)
       : sum_grad(sum.GetGrad()), sum_hess(sum.GetHess()) {}
-  explicit GradStats(const GradType grad, const GradType hess)
-      : sum_grad(grad), sum_hess(hess) {}
+  explicit GradStats(const GradType grad, const GradType hess) : sum_grad(grad), sum_hess(hess) {}
   /*!
    * \brief accumulate statistics
    * \param p the gradient pair
@@ -340,16 +250,12 @@ struct XGBOOST_ALIGNAS(16) GradStats {
   inline void Add(GradientPair p) { this->Add(p.GetGrad(), p.GetHess()); }
 
   /*! \brief add statistics to the data */
-  inline void Add(const GradStats& b) {
+  inline void Add(const GradStats &b) {
     sum_grad += b.sum_grad;
     sum_hess += b.sum_hess;
   }
-  /*! \brief same as add, reduce is used in All Reduce */
-  inline static void Reduce(GradStats& a, const GradStats& b) { // NOLINT(*)
-    a.Add(b);
-  }
   /*! \brief set current value to a - b */
-  inline void SetSubstract(const GradStats& a, const GradStats& b) {
+  inline void SetSubstract(const GradStats &a, const GradStats &b) {
     sum_grad = a.sum_grad - b.sum_grad;
     sum_hess = a.sum_hess - b.sum_hess;
   }
@@ -375,14 +281,20 @@ inline GradStats &CopyStats(GradStats const &src, GradStats *dst) {  // NOLINT
   return *dst;
 }
 
+template <typename T>
+GradStats &CopyStats(linalg::VectorView<T> const &src, GradStats *dst) {  // NOLINT
+  *dst = GradStats{src(0)};
+  return *dst;
+}
+
 /*!
  * \brief statistics that is helpful to store
  *   and represent a split solution for the tree
  */
-template<typename GradientT>
+template <typename GradientT>
 struct SplitEntryContainer {
   /*! \brief loss change after split this node */
-  bst_float loss_chg {0.0f};
+  bst_float loss_chg{0.0f};
   /*! \brief split index */
   bst_feature_t sindex{0};
   bst_float split_value{0.0f};
@@ -425,59 +337,6 @@ struct SplitEntryContainer {
     return os;
   }
 
-  /**
-   * @brief Copy primitive fields into this, and collect cat_bits into a vector.
-   *
-   * This is used for allgather.
-   *
-   * @param that The other entry to copy from
-   * @param collected_cat_bits The vector to collect cat_bits
-   * @param cat_bits_sizes The sizes of the collected cat_bits
-   */
-  void CopyAndCollect(SplitEntryContainer<GradientT> const &that,
-                      std::vector<uint32_t> *collected_cat_bits,
-                      std::vector<std::size_t> *cat_bits_sizes) {
-    loss_chg = that.loss_chg;
-    sindex = that.sindex;
-    split_value = that.split_value;
-    is_cat = that.is_cat;
-    static_assert(std::is_trivially_copyable_v<GradientT>);
-    left_sum = that.left_sum;
-    right_sum = that.right_sum;
-    collected_cat_bits->insert(collected_cat_bits->end(), that.cat_bits.cbegin(),
-                               that.cat_bits.cend());
-    cat_bits_sizes->emplace_back(that.cat_bits.size());
-  }
-
-  /**
-   * @brief Copy primitive fields into this, and collect cat_bits and gradient sums into vectors.
-   *
-   * This is used for allgather.
-   *
-   * @param that The other entry to copy from
-   * @param collected_cat_bits The vector to collect cat_bits
-   * @param cat_bits_sizes The sizes of the collected cat_bits
-   * @param collected_gradients The vector to collect gradients
-   */
-  template <typename G>
-  void CopyAndCollect(SplitEntryContainer<GradientT> const &that,
-                      std::vector<uint32_t> *collected_cat_bits,
-                      std::vector<std::size_t> *cat_bits_sizes,
-                      std::vector<G> *collected_gradients) {
-    loss_chg = that.loss_chg;
-    sindex = that.sindex;
-    split_value = that.split_value;
-    is_cat = that.is_cat;
-    collected_cat_bits->insert(collected_cat_bits->end(), that.cat_bits.cbegin(),
-                               that.cat_bits.cend());
-    cat_bits_sizes->emplace_back(that.cat_bits.size());
-    static_assert(!std::is_trivially_copyable_v<GradientT>);
-    collected_gradients->insert(collected_gradients->end(), that.left_sum.cbegin(),
-                                that.left_sum.cend());
-    collected_gradients->insert(collected_gradients->end(), that.right_sum.cbegin(),
-                                that.right_sum.cend());
-  }
-
   /*!\return feature index to split on */
   [[nodiscard]] bst_feature_t SplitIndex() const { return sindex & ((1U << 31) - 1U); }
   /*!\return whether missing value goes to left branch */
@@ -508,7 +367,7 @@ struct SplitEntryContainer {
    * \param e candidate split solution
    * \return whether the proposed split is better and can replace current split
    */
-  inline bool Update(const SplitEntryContainer &e) {
+  bool Update(const SplitEntryContainer &e) {
     if (this->NeedReplace(e.loss_chg, e.SplitIndex())) {
       this->loss_chg = e.loss_chg;
       this->sindex = e.sindex;
@@ -549,12 +408,6 @@ struct SplitEntryContainer {
       return false;
     }
   }
-
-  /*! \brief same as update, used by AllReduce*/
-  inline static void Reduce(SplitEntryContainer &dst,         // NOLINT(*)
-                            const SplitEntryContainer &src) { // NOLINT(*)
-    dst.Update(src);
-  }
 };
 
 using SplitEntry = SplitEntryContainer<GradStats>;
@@ -570,9 +423,8 @@ using SplitEntry = SplitEntryContainer<GradStats>;
  *
  * \param p_out Pointer to output
  */
-void ParseInteractionConstraint(
-    std::string const &constraint_str,
-    std::vector<std::vector<xgboost::bst_feature_t>> *p_out);
+void ParseInteractionConstraint(std::string const &constraint_str,
+                                std::vector<std::vector<xgboost::bst_feature_t>> *p_out);
 }  // namespace xgboost
 
 // define string serializer for vector, to get the arguments

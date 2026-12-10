@@ -25,11 +25,10 @@
 #include <vector>
 
 namespace xgboost {
-
 namespace tree {
 struct ScalarTreeView;
 struct MultiTargetTreeView;
-}
+}  // namespace tree
 
 class Json;
 
@@ -59,7 +58,7 @@ struct RTreeNodeStat {
   float loss_chg;
   /** @brief sum of hessian values, used to measure coverage of data */
   float sum_hess;
-  /** @brief weight of current node */
+  /** @brief weight of current node before applying the learning rate */
   float base_weight;
   /** @brief number of child that is leaf node known up to now */
   int leaf_child_cnt{0};
@@ -88,7 +87,7 @@ class RegTree : public Model {
   /** @brief tree node */
   class Node {
    public:
-    XGBOOST_DEVICE Node()  {
+    XGBOOST_DEVICE Node() {
       // assert compact alignment
       static_assert(sizeof(Node) == 4 * sizeof(int) + sizeof(Info), "Node: 64 bit align");
     }
@@ -132,16 +131,12 @@ class RegTree : public Model {
      * \brief set the left child
      * \param nid node id to right child
      */
-    XGBOOST_DEVICE void SetLeftChild(int nid) {
-      this->cleft_ = nid;
-    }
+    XGBOOST_DEVICE void SetLeftChild(int nid) { this->cleft_ = nid; }
     /*!
      * \brief set the right child
      * \param nid node id to right child
      */
-    XGBOOST_DEVICE void SetRightChild(int nid) {
-      this->cright_ = nid;
-    }
+    XGBOOST_DEVICE void SetRightChild(int nid) { this->cright_ = nid; }
     /*!
      * \brief set split condition of current node
      * \param split_index feature index to split
@@ -166,22 +161,17 @@ class RegTree : public Model {
       this->cright_ = right;
     }
     /*! \brief mark that this node is deleted */
-    XGBOOST_DEVICE void MarkDelete() {
-      this->sindex_ = kDeletedNodeMarker;
-    }
+    XGBOOST_DEVICE void MarkDelete() { this->sindex_ = kDeletedNodeMarker; }
     /*! \brief Reuse this deleted node. */
-    XGBOOST_DEVICE void Reuse() {
-      this->sindex_ = 0;
-    }
+    XGBOOST_DEVICE void Reuse() { this->sindex_ = 0; }
     // set parent
     XGBOOST_DEVICE void SetParent(int pidx, bool is_left_child = true) {
       if (is_left_child) pidx |= (1U << 31);
       this->parent_ = pidx;
     }
     bool operator==(const Node& b) const {
-      return parent_ == b.parent_ && cleft_ == b.cleft_ &&
-             cright_ == b.cright_ && sindex_ == b.sindex_ &&
-             info_.leaf_value == b.info_.leaf_value;
+      return parent_ == b.parent_ && cleft_ == b.cleft_ && cright_ == b.cright_ &&
+             sindex_ == b.sindex_ && info_.leaf_value == b.info_.leaf_value;
     }
 
    private:
@@ -189,7 +179,7 @@ class RegTree : public Model {
      * \brief in leaf node, we have weights, in non-leaf nodes,
      *        we have split condition
      */
-    union Info{
+    union Info {
       bst_float leaf_value;
       SplitCondT split_cond;
     };
@@ -277,94 +267,39 @@ class RegTree : public Model {
   }
 
   /*! \brief get node statistics given nid */
-  RTreeNodeStat& Stat(int nid) {
-    return stats_.HostVector()[nid];
-  }
+  RTreeNodeStat& Stat(int nid) { return stats_.HostVector()[nid]; }
 
   void LoadModel(Json const& in) override;
   void SaveModel(Json* out) const override;
 
-  bool operator==(const RegTree& b) const {
-    return nodes_.ConstHostVector() == b.nodes_.ConstHostVector() &&
-           stats_.ConstHostVector() == b.stats_.ConstHostVector() &&
-           deleted_nodes_ == b.deleted_nodes_ && param_ == b.param_;
-  }
-  /*!
-   * \brief Compares whether 2 trees are equal from a user's perspective.  The equality
+  /**
+   * @brief Compares whether 2 trees are equal from a user's perspective.  The equality
    *        compares only non-deleted nodes.
    *
-   * \param b The other tree.
+   * @param b The other tree.
    */
-  [[nodiscard]] bool Equal(const RegTree& b) const;
+  [[nodiscard]] bool Equal(RegTree const& b) const;
 
   /**
-   * \brief Expands a leaf node into two additional leaf nodes.
+   * @brief Expand a scalar leaf using unscaled weights and explicit split metadata.
    *
-   * \param nid               The node index to expand.
-   * \param split_index       Feature index of the split.
-   * \param split_value       The split condition.
-   * \param default_left      True to default left.
-   * \param base_weight       The base weight, before learning rate.
-   * \param left_leaf_weight  The left leaf weight for prediction, modified by learning rate.
-   * \param right_leaf_weight The right leaf weight for prediction, modified by learning rate.
-   * \param loss_change       The loss change.
-   * \param sum_hess          The sum hess.
-   * \param left_sum          The sum hess of left leaf.
-   * \param right_sum         The sum hess of right leaf.
-   * \param leaf_right_child  The right child index of leaf, by default kInvalidNodeId,
-   *                          some updaters use the right child index of leaf as a marker
+   * Prediction leaves are initialized by FinalizeLeaves after tree construction.
+   * The optional right-child marker is used by the exact updater during construction.
    */
-  void ExpandNode(bst_node_t nid, unsigned split_index, bst_float split_value,
-                  bool default_left, bst_float base_weight,
-                  bst_float left_leaf_weight, bst_float right_leaf_weight,
-                  bst_float loss_change, float sum_hess, float left_sum,
-                  float right_sum,
-                  bst_node_t leaf_right_child = kInvalidNodeId);
+  void Expand(tree::ExpandData<float> const& node, bst_node_t leaf_right_child = kInvalidNodeId);
+  /** @brief Expand multiple vector leaves using unscaled weights. */
+  void Expand(Context const* ctx, tree::ExpandBatch const& batch);
+  /** @brief Initialize prediction leaves from base weights, applying the learning rate. */
+  void FinalizeLeaves(float learning_rate);
   /**
-   * @brief Expands a leaf node into two additional leaf nodes for a multi-target tree.
+   * @brief Initialize vector prediction leaves from unscaled output weights.
    *
-   * @param gain      The gain (loss change) from this split.
-   * @param sum_hess  The sum of hessians for the parent node (coverage).
-   * @param left_sum  The sum of hessians for the left child (coverage).
-   * @param right_sum The sum of hessians for the right child (coverage).
+   * @param leaves The node indices of all valid leaves.
+   * @param weights Row-major output weights, with NumTargets() values per leaf.
+   * @param learning_rate Applied to output weights without modifying base weights.
    */
-  void ExpandNode(bst_node_t nidx, bst_feature_t split_index, float split_cond, bool default_left,
-                  linalg::VectorView<float const> base_weight,
-                  linalg::VectorView<float const> left_weight,
-                  linalg::VectorView<float const> right_weight, float loss_chg, float sum_hess,
-                  float left_sum, float right_sum);
-  /**
-   * @brief Set all leaf weights for a multi-target tree.
-   *
-   * The leaf weight can be different from the internal weight stored by @ref ExpandNode
-   * This function is used to set the leaf at the end of tree construction.
-   *
-   * @param leaves  The node indices for all leaves. This must contain all the leaves in this tree.
-   * @param weights Row-major matrix for leaf weights, each row contains a leaf specified by the
-   *                leaves parameter.
-   */
-  void SetLeaves(std::vector<bst_node_t> leaves, common::Span<float const> weights);
-
-  /**
-   * \brief Expands a leaf node with categories
-   *
-   * \param nid               The node index to expand.
-   * \param split_index       Feature index of the split.
-   * \param split_cat         The bitset containing categories
-   * \param default_left      True to default left.
-   * \param base_weight       The base weight, before learning rate.
-   * \param left_leaf_weight  The left leaf weight for prediction, modified by learning rate.
-   * \param right_leaf_weight The right leaf weight for prediction, modified by learning rate.
-   * \param loss_change       The loss change.
-   * \param sum_hess          The sum hess.
-   * \param left_sum          The sum hess of left leaf.
-   * \param right_sum         The sum hess of right leaf.
-   */
-  void ExpandCategorical(bst_node_t nid, bst_feature_t split_index,
-                         common::Span<const uint32_t> split_cat, bool default_left,
-                         bst_float base_weight, bst_float left_leaf_weight,
-                         bst_float right_leaf_weight, bst_float loss_change, float sum_hess,
-                         float left_sum, float right_sum);
+  void FinalizeLeaves(common::Span<bst_node_t const> leaves, common::Span<float const> weights,
+                      float learning_rate);
   /**
    * @brief Whether this tree has categorical split.
    */
@@ -412,6 +347,8 @@ class RegTree : public Model {
    * @brief Get the depth of a node.
    */
   [[nodiscard]] bst_node_t GetDepth(bst_node_t nidx) const;
+  /** @brief Set the unscaled weight and coverage for a scalar root. */
+  void SetRoot(float weight, float sum_hess);
   /**
    * @brief Set the root weight and statistics for a multi-target tree.
    *
@@ -459,12 +396,6 @@ class RegTree : public Model {
      * \return the i-th feature value
      */
     [[nodiscard]] bst_float GetFvalue(size_t i) const;
-    /*!
-     * \brief check whether i-th entry is missing
-     * \param i feature index.
-     * \return whether i-th value is missing.
-     */
-    [[nodiscard]] bool IsMissing(size_t i) const;
     [[nodiscard]] bool HasMissing() const;
     void HasMissing(bool has_missing) { this->has_missing_ = has_missing; }
 
@@ -567,7 +498,7 @@ class RegTree : public Model {
   // vector of nodes
   HostDeviceVector<Node> nodes_;
   // free node space, used during training process
-  std::vector<int>  deleted_nodes_;
+  std::vector<int> deleted_nodes_;
   // stats of nodes
   HostDeviceVector<RTreeNodeStat> stats_;
   HostDeviceVector<FeatureType> split_types_;
@@ -632,15 +563,9 @@ inline void RegTree::FVec::Fill(SparsePage::Inst const& inst) {
 
 inline void RegTree::FVec::Drop() { this->Init(this->Size()); }
 
-inline size_t RegTree::FVec::Size() const {
-  return data_.size();
-}
+inline size_t RegTree::FVec::Size() const { return data_.size(); }
 
-inline float RegTree::FVec::GetFvalue(size_t i) const {
-  return data_[i];
-}
-
-inline bool RegTree::FVec::IsMissing(size_t i) const { return std::isnan(data_[i]); }
+inline float RegTree::FVec::GetFvalue(size_t i) const { return data_[i]; }
 
 inline bool RegTree::FVec::HasMissing() const { return has_missing_; }
 

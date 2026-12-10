@@ -1,9 +1,10 @@
 /**
- * Copyright 2021-2024, XGBoost Contributors
+ * Copyright 2021-2026, XGBoost Contributors
  */
 #ifndef XGBOOST_METRIC_AUC_H_
 #define XGBOOST_METRIC_AUC_H_
 #include <cmath>
+#include <cstdint>
 #include <memory>
 #include <tuple>
 #include <utility>
@@ -11,10 +12,13 @@
 #include "../collective/communicator-inl.h"
 #include "xgboost/base.h"
 #include "xgboost/data.h"
+#include "xgboost/host_device_vector.h"
 #include "xgboost/metric.h"
 #include "xgboost/span.h"
 
 namespace xgboost::metric {
+enum class MultiAUCType : std::uint8_t { kMultiClass, kMultiLabel };
+
 /***********
  * ROC AUC *
  ***********/
@@ -22,41 +26,35 @@ XGBOOST_DEVICE inline double TrapezoidArea(double x0, double x1, double y0, doub
   return std::abs(x0 - x1) * (y0 + y1) * 0.5f;
 }
 
+namespace cuda_impl {
 struct DeviceAUCCache;
+}  // namespace cuda_impl
 
-std::tuple<double, double, double> GPUBinaryROCAUC(Context const *ctx,
-                                                   common::Span<float const> predts,
-                                                   MetaInfo const &info,
-                                                   std::shared_ptr<DeviceAUCCache> *p_cache);
+enum class AUCCurve : std::uint8_t { kROC, kPR };
 
-double GPUMultiClassROCAUC(Context const *ctx, common::Span<float const> predts,
-                           MetaInfo const &info, std::shared_ptr<DeviceAUCCache> *p_cache,
-                           std::size_t n_classes);
+template <AUCCurve curve>
+struct BinaryAUCKernel {
+  using Signature = std::tuple<double, double, double>(Context const*,
+                                                       HostDeviceVector<float> const&,
+                                                       MetaInfo const&,
+                                                       std::shared_ptr<cuda_impl::DeviceAUCCache>*);
+};
 
-std::pair<double, std::uint32_t> GPURankingAUC(Context const *ctx, common::Span<float const> predts,
-                                               MetaInfo const &info,
-                                               std::shared_ptr<DeviceAUCCache> *cache);
+template <AUCCurve curve>
+struct MultiAUCKernel {
+  using Signature = double(Context const*, HostDeviceVector<float> const&, MetaInfo const&,
+                           std::shared_ptr<cuda_impl::DeviceAUCCache>*, std::size_t, MultiAUCType);
+};
 
-/**********
- * PR AUC *
- **********/
-std::tuple<double, double, double> GPUBinaryPRAUC(Context const *ctx,
-                                                  common::Span<float const> predts,
-                                                  MetaInfo const &info,
-                                                  std::shared_ptr<DeviceAUCCache> *p_cache);
-
-double GPUMultiClassPRAUC(Context const *ctx, common::Span<float const> predts,
-                          MetaInfo const &info, std::shared_ptr<DeviceAUCCache> *p_cache,
-                          std::size_t n_classes);
-
-std::pair<double, std::uint32_t> GPURankingPRAUC(Context const *ctx,
-                                                 common::Span<float const> predts,
-                                                 MetaInfo const &info,
-                                                 std::shared_ptr<DeviceAUCCache> *cache);
+template <AUCCurve curve>
+struct RankingAUCKernel {
+  using Signature = std::pair<double, std::uint32_t>(Context const*, HostDeviceVector<float> const&,
+                                                     MetaInfo const&,
+                                                     std::shared_ptr<cuda_impl::DeviceAUCCache>*);
+};
 
 namespace detail {
-XGBOOST_DEVICE inline double CalcH(double fp_a, double fp_b, double tp_a,
-                                   double tp_b) {
+XGBOOST_DEVICE inline double CalcH(double fp_a, double fp_b, double tp_a, double tp_b) {
   return (fp_b - fp_a) / (tp_b - tp_a);
 }
 
@@ -66,8 +64,7 @@ XGBOOST_DEVICE inline double CalcB(double fp_a, double h, double tp_a, double to
 
 XGBOOST_DEVICE inline double CalcA(double h) { return h + 1; }
 
-XGBOOST_DEVICE inline double CalcDeltaPRAUC(double fp_prev, double fp,
-                                            double tp_prev, double tp,
+XGBOOST_DEVICE inline double CalcDeltaPRAUC(double fp_prev, double fp, double tp_prev, double tp,
                                             double total_pos) {
   double pr_prev = tp_prev / total_pos;
   double pr = tp / total_pos;
@@ -85,9 +82,7 @@ XGBOOST_DEVICE inline double CalcDeltaPRAUC(double fp_prev, double fp,
 
   double area = 0;
   if (b != 0.0) {
-    area = (pr - pr_prev -
-            b / a * (std::log(a * pr + b) - std::log(a * pr_prev + b))) /
-           a;
+    area = (pr - pr_prev - b / a * (std::log(a * pr + b) - std::log(a * pr_prev + b))) / a;
   } else {
     area = (pr - pr_prev) / a;
   }
@@ -96,8 +91,8 @@ XGBOOST_DEVICE inline double CalcDeltaPRAUC(double fp_prev, double fp,
 }  // namespace detail
 
 inline void InvalidGroupAUC() {
-  LOG(INFO) << "Invalid group with less than 3 samples is found on worker "
-            << collective::GetRank() << ".  Calculating AUC value requires at "
+  LOG(INFO) << "Invalid group with less than 3 samples is found on worker " << collective::GetRank()
+            << ".  Calculating AUC value requires at "
             << "least 2 pairs of samples.";
 }
 

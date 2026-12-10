@@ -1,24 +1,32 @@
 /**
- * Copyright 2015-2025, XGBoost contributors
+ * Copyright 2015-2026, XGBoost contributors
  *
  * \brief CUDA implementation of lambdarank.
  */
-#include <dmlc/registry.h>                      // for DMLC_REGISTRY_FILE_TAG
-#include <thrust/fill.h>                        // for fill_n
-#include <thrust/for_each.h>                    // for for_each_n
-#include <thrust/iterator/counting_iterator.h>  // for make_counting_iterator
-#include <thrust/iterator/zip_iterator.h>       // for make_zip_iterator
-#include <thrust/tuple.h>                       // for make_tuple, tuple, tie, get
+#include <dmlc/registry.h>                 // for DMLC_REGISTRY_FILE_TAG
+#include <thrust/fill.h>                   // for fill_n
+#include <thrust/for_each.h>               // for for_each_n
+#include <thrust/iterator/zip_iterator.h>  // for make_zip_iterator
 
-#include <algorithm>  // for min
-#include <cassert>    // for assert
-#include <cmath>      // for abs, log2, isinf
-#include <cstddef>    // for size_t
-#include <cstdint>    // for int32_t
-#include <memory>     // for shared_ptr
+#include <algorithm>         // for min
+#include <cassert>           // for assert
+#include <cmath>             // for abs, log2, isinf
+#include <cstddef>           // for size_t
+#include <cstdint>           // for int32_t
+#if defined(XGBOOST_USE_HIP)
+#include <tuple>
+#include <utility>
+// HIP: no libcu++; map cuda::std onto std (std:: functors/pair/tuple are constexpr, so device-callable).
+namespace cuda { namespace std { using namespace ::std; } }
+#else
+#include <cuda/std/tuple>    // for make_tuple, tuple, get
+#include <cuda/std/utility>  // for swap
+#endif
+#include <memory>            // for shared_ptr
 #include <utility>
 
 #include "../common/algorithm.cuh"       // for SegmentedArgSort
+#include "../common/cuda_compat.cuh"     // for CUDA compatibility
 #include "../common/cuda_context.cuh"    // for CUDAContext
 #include "../common/deterministic.cuh"   // for CreateRoundingFactor, TruncateWithRounding
 #include "../common/device_helpers.cuh"  // for SegmentId, TemporaryArray, AtomicAddGpair
@@ -53,13 +61,12 @@ void MinBias(Context const* ctx, std::shared_ptr<ltr::RankingCache> p_cache,
   auto cuctx = ctx->CUDACtx();
 
   auto k = t_plus.Size();
-  auto const& p = p_cache->Param();
   CHECK_GT(k, 0);
   CHECK_EQ(k, p_cache->MaxPositionSize());
 
   auto key_it = dh::MakeTransformIterator<std::size_t>(
-      thrust::make_counting_iterator(0ul), [=] XGBOOST_DEVICE(std::size_t i) { return i * k; });
-  auto val_it = dh::MakeTransformIterator<double>(thrust::make_counting_iterator(0ul),
+      dh::make_counting_iterator(0ul), [=] XGBOOST_DEVICE(std::size_t i) { return i * k; });
+  auto val_it = dh::MakeTransformIterator<double>(dh::make_counting_iterator(0ul),
                                                   [=] XGBOOST_DEVICE(std::size_t i) {
                                                     if (i >= k) {
                                                       return std::abs(tj_minus(i - k));
@@ -77,7 +84,7 @@ void MinBias(Context const* ctx, std::shared_ptr<ltr::RankingCache> p_cache,
 /**
  * \brief Type for gradient statistic. (Gradient, cost for unbiased LTR, normalization factor)
  */
-using GradCostNorm = thrust::tuple<GradientPair, double, double>;
+using GradCostNorm = cuda::std::tuple<GradientPair, double, double>;
 
 /**
  * \brief Obtain and update the gradient for one pair.
@@ -105,10 +112,10 @@ struct GetGradOp {
 
     std::size_t rank_high = i, rank_low = j;
     if (g_label(g_rank[i]) == g_label(g_rank[j])) {
-      return thrust::make_tuple(GradientPair{}, 0.0, 0.0);
+      return cuda::std::make_tuple(GradientPair{}, 0.0, 0.0);
     }
     if (g_label(g_rank[i]) < g_label(g_rank[j])) {
-      thrust::swap(rank_high, rank_low);
+      cuda::std::swap(rank_high, rank_low);
     }
 
     double cost{0};
@@ -160,8 +167,8 @@ struct GetGradOp {
       }
     }
 
-    return thrust::make_tuple(GradientPair{std::abs(pg.GetGrad()), std::abs(pg.GetHess())},
-                              std::abs(cost), -2.0 * static_cast<double>(pg.GetGrad()));
+    return cuda::std::make_tuple(GradientPair{std::abs(pg.GetGrad()), std::abs(pg.GetHess())},
+                                 std::abs(cost), -2.0 * static_cast<double>(pg.GetGrad()));
   }
 };
 
@@ -211,20 +218,20 @@ void CalcGrad(Context const* ctx, MetaInfo const& info, std::shared_ptr<ltr::Ran
   /**
    * First pass, gather info for normalization and rounding factor.
    */
-  auto val_it = dh::MakeTransformIterator<GradCostNorm>(thrust::make_counting_iterator(0ul),
+  auto val_it = dh::MakeTransformIterator<GradCostNorm>(dh::make_counting_iterator(0ul),
                                                         make_get_grad(false));
   auto reduction_op = [] XGBOOST_DEVICE(GradCostNorm const& l,
                                         GradCostNorm const& r) -> GradCostNorm {
     // get maximum gradient for each group, along with cost and the normalization term
-    auto const& lg = thrust::get<0>(l);
-    auto const& rg = thrust::get<0>(r);
+    auto const& lg = cuda::std::get<0>(l);
+    auto const& rg = cuda::std::get<0>(r);
     auto grad = std::max(lg.GetGrad(), rg.GetGrad());
     auto hess = std::max(lg.GetHess(), rg.GetHess());
-    auto cost = std::max(thrust::get<1>(l), thrust::get<1>(r));
-    double sum_lambda = thrust::get<2>(l) + thrust::get<2>(r);
-    return thrust::make_tuple(GradientPair{grad, hess}, cost, sum_lambda);
+    auto cost = std::max(cuda::std::get<1>(l), cuda::std::get<1>(r));
+    double sum_lambda = cuda::std::get<2>(l) + cuda::std::get<2>(r);
+    return cuda::std::make_tuple(GradientPair{grad, hess}, cost, sum_lambda);
   };
-  auto init = thrust::make_tuple(GradientPair{0.0f, 0.0f}, 0.0, 0.0);
+  auto init = cuda::std::make_tuple(GradientPair{0.0f, 0.0f}, 0.0, 0.0);
   common::Span<GradCostNorm> d_max_lambdas = p_cache->MaxLambdas<GradCostNorm>(ctx, n_groups);
   CHECK_EQ(n_groups * sizeof(GradCostNorm), d_max_lambdas.size_bytes());
   // Reduce by group.
@@ -249,14 +256,14 @@ void CalcGrad(Context const* ctx, MetaInfo const& info, std::shared_ptr<ltr::Ran
   auto d_rounding = p_cache->CUDARounding(ctx);
   dh::LaunchN(n_groups, ctx->CUDACtx()->Stream(), [=] XGBOOST_DEVICE(std::size_t g) mutable {
     auto group_size = d_gptr[g + 1] - d_gptr[g];
-    auto const& max_grad = thrust::get<0>(d_max_lambdas[g]);
+    auto const& max_grad = cuda::std::get<0>(d_max_lambdas[g]);
     // float group size
     auto fgs = static_cast<float>(group_size);
     auto grad = common::CreateRoundingFactor(fgs * max_grad.GetGrad(), group_size);
     auto hess = common::CreateRoundingFactor(fgs * max_grad.GetHess(), group_size);
     d_rounding(g) = GradientPair{grad, hess};
 
-    auto cost = thrust::get<1>(d_max_lambdas[g]);
+    auto cost = cuda::std::get<1>(d_max_lambdas[g]);
     if (unbiased) {
       cost /= std::min(d_min_bias[0], d_min_bias[1]);
       d_cost_rounding[0] = common::CreateRoundingFactor(fgs * cost, group_size);
@@ -266,8 +273,8 @@ void CalcGrad(Context const* ctx, MetaInfo const& info, std::shared_ptr<ltr::Ran
   /**
    * Second pass, actual update to gradient and bias.
    */
-  thrust::for_each_n(ctx->CUDACtx()->CTP(), thrust::make_counting_iterator(0ul),
-                     p_cache->CUDAThreads(), make_get_grad(true));
+  thrust::for_each_n(ctx->CUDACtx()->CTP(), dh::make_counting_iterator(0ul), p_cache->CUDAThreads(),
+                     make_get_grad(true));
 
   /**
    * Lastly, normalization and weight.
@@ -278,14 +285,14 @@ void CalcGrad(Context const* ctx, MetaInfo const& info, std::shared_ptr<ltr::Ran
   auto n_pairs = p_cache->Param().NumPair();
   bool is_mean = p_cache->Param().IsMean();
   CHECK_EQ(is_mean, !has_truncation);
-  thrust::for_each_n(ctx->CUDACtx()->CTP(), thrust::make_counting_iterator(0ul), d_gpair.Size(),
+  thrust::for_each_n(ctx->CUDACtx()->CTP(), dh::make_counting_iterator(0ul), d_gpair.Size(),
                      [=] XGBOOST_DEVICE(std::size_t i) mutable {
                        auto g = dh::SegmentId(d_gptr, i);
                        if (need_norm) {
                          double norm = 1.0;
                          if (has_truncation) {
                            // Normalize using gradient for top-k.
-                           auto sum_lambda = thrust::get<2>(d_max_lambdas[g]);
+                           auto sum_lambda = cuda::std::get<2>(d_max_lambdas[g]);
                            if (sum_lambda > 0.0) {
                              norm = std::log2(1.0 + sum_lambda) / sum_lambda;
                            }
@@ -305,8 +312,9 @@ void CalcGrad(Context const* ctx, MetaInfo const& info, std::shared_ptr<ltr::Ran
  * @brief Handles boilerplate code like getting device spans.
  */
 template <bool norm_by_diff, typename Delta>
-void Launch(Context const* ctx, std::int32_t iter, HostDeviceVector<float> const& preds,
-            const MetaInfo& info, std::shared_ptr<ltr::RankingCache> p_cache, Delta delta,
+void Launch(Context const* ctx, std::uint32_t seed, HostDeviceVector<float> const& preds,
+            const MetaInfo& info, std::shared_ptr<ltr::RankingCache> p_cache,
+            common::Span<std::size_t const> rank_idx, Delta delta,
             linalg::VectorView<double const> ti_plus,   // input bias ratio
             linalg::VectorView<double const> tj_minus,  // input bias ratio
             linalg::VectorView<double> li, linalg::VectorView<double> lj,
@@ -314,7 +322,6 @@ void Launch(Context const* ctx, std::int32_t iter, HostDeviceVector<float> const
   // boilerplate
   auto device = ctx->Device();
   dh::safe_cuda(cudaSetDevice(device.ordinal));
-  auto n_groups = p_cache->Groups();
 
   info.labels.SetDevice(device);
   preds.SetDevice(device);
@@ -335,7 +342,6 @@ void Launch(Context const* ctx, std::int32_t iter, HostDeviceVector<float> const
 
   auto const d_threads_group_ptr = p_cache->CUDAThreadsGroupPtr();
   auto const d_gptr = p_cache->DataGroupPtr(ctx);
-  auto const rank_idx = p_cache->SortedIdx(ctx, predts);
 
   auto const unbiased = p_cache->Param().lambdarank_unbiased;
 
@@ -346,7 +352,7 @@ void Launch(Context const* ctx, std::int32_t iter, HostDeviceVector<float> const
 
   KernelInputs args{ti_plus,        tj_minus, li,     lj,     d_gptr,     d_threads_group_ptr,
                     rank_idx,       label,    predts, gpairs, d_rounding, d_cost_rounding.data(),
-                    d_y_sorted_idx, iter};
+                    d_y_sorted_idx, seed};
 
   // dispatch based on unbiased and truncation
   if (p_cache->Param().HasTruncation()) {
@@ -372,7 +378,7 @@ common::Span<std::size_t const> SortY(Context const* ctx, MetaInfo const& info,
   auto label = info.labels.View(ctx->Device());
   // The buffer for ranked y is necessary as cub segmented sort accepts only pointer.
   auto d_y_ranked = p_cache->RankedY(ctx, info.num_row_);
-  thrust::for_each_n(ctx->CUDACtx()->CTP(), thrust::make_counting_iterator(0ul), d_y_ranked.size(),
+  thrust::for_each_n(ctx->CUDACtx()->CTP(), dh::make_counting_iterator(0ul), d_y_ranked.size(),
                      [=] XGBOOST_DEVICE(std::size_t i) {
                        auto g = dh::SegmentId(d_group_ptr, i);
                        auto g_label =
@@ -387,7 +393,7 @@ common::Span<std::size_t const> SortY(Context const* ctx, MetaInfo const& info,
   return d_y_sorted_idx;
 }
 
-void LambdaRankGetGradientNDCG(Context const* ctx, std::int32_t iter,
+void LambdaRankGetGradientNDCG(Context const* ctx, std::uint32_t seed,
                                const HostDeviceVector<float>& preds, const MetaInfo& info,
                                std::shared_ptr<ltr::NDCGCache> p_cache,
                                linalg::VectorView<double const> ti_plus,   // input bias ratio
@@ -403,6 +409,7 @@ void LambdaRankGetGradientNDCG(Context const* ctx, std::int32_t iter,
   info.labels.SetDevice(device);
   preds.SetDevice(device);
 
+  auto const rank_idx = p_cache->SortedIdx(ctx, preds.ConstDeviceSpan());
   auto const exp_gain = p_cache->Param().ndcg_exp_gain;
   auto delta_ndcg = [=] XGBOOST_DEVICE(float y_high, float y_low, std::size_t rank_high,
                                        std::size_t rank_low, bst_group_t g) {
@@ -410,9 +417,10 @@ void LambdaRankGetGradientNDCG(Context const* ctx, std::int32_t iter,
                     : DeltaNDCG<false>(y_high, y_low, rank_high, rank_low, d_inv_IDCG(g), discount);
   };
   if (p_cache->Param().lambdarank_score_normalization) {
-    Launch<true>(ctx, iter, preds, info, p_cache, delta_ndcg, ti_plus, tj_minus, li, lj, out_gpair);
+    Launch<true>(ctx, seed, preds, info, p_cache, rank_idx, delta_ndcg, ti_plus, tj_minus, li, lj,
+                 out_gpair);
   } else {
-    Launch<false>(ctx, iter, preds, info, p_cache, delta_ndcg, ti_plus, tj_minus, li, lj,
+    Launch<false>(ctx, seed, preds, info, p_cache, rank_idx, delta_ndcg, ti_plus, tj_minus, li, lj,
                   out_gpair);
   }
 }
@@ -427,7 +435,7 @@ void MAPStat(Context const* ctx, MetaInfo const& info, common::Span<std::size_t 
 
   auto group_ptr = p_cache->DataGroupPtr(ctx);
   auto key_it = dh::MakeTransformIterator<std::size_t>(
-      thrust::make_counting_iterator(0ul),
+      dh::make_counting_iterator(0ul),
       [=] XGBOOST_DEVICE(std::size_t i) -> std::size_t { return dh::SegmentId(group_ptr, i); });
   auto label = info.labels.View(ctx->Device()).Slice(linalg::All(), 0);
   auto const* cuctx = ctx->CUDACtx();
@@ -435,7 +443,7 @@ void MAPStat(Context const* ctx, MetaInfo const& info, common::Span<std::size_t 
   {
     // calculate number of relevant documents
     auto val_it = dh::MakeTransformIterator<double>(
-        thrust::make_counting_iterator(0ul), [=] XGBOOST_DEVICE(std::size_t i) -> double {
+        dh::make_counting_iterator(0ul), [=] XGBOOST_DEVICE(std::size_t i) -> double {
           auto g = dh::SegmentId(group_ptr, i);
           auto g_label = label.Slice(linalg::Range(group_ptr[g], group_ptr[g + 1]));
           auto idx_in_group = i - group_ptr[g];
@@ -448,7 +456,7 @@ void MAPStat(Context const* ctx, MetaInfo const& info, common::Span<std::size_t 
   {
     // \sum l_k/k
     auto val_it = dh::MakeTransformIterator<double>(
-        thrust::make_counting_iterator(0ul), [=] XGBOOST_DEVICE(std::size_t i) -> double {
+        dh::make_counting_iterator(0ul), [=] XGBOOST_DEVICE(std::size_t i) -> double {
           auto g = dh::SegmentId(group_ptr, i);
           auto g_label = label.Slice(linalg::Range(group_ptr[g], group_ptr[g + 1]));
           auto g_sorted_idx = d_rank_idx.subspan(group_ptr[g], group_ptr[g + 1] - group_ptr[g]);
@@ -461,7 +469,7 @@ void MAPStat(Context const* ctx, MetaInfo const& info, common::Span<std::size_t 
   }
 }
 
-void LambdaRankGetGradientMAP(Context const* ctx, std::int32_t iter,
+void LambdaRankGetGradientMAP(Context const* ctx, std::uint32_t seed,
                               HostDeviceVector<float> const& predt, const MetaInfo& info,
                               std::shared_ptr<ltr::MAPCache> p_cache,
                               linalg::VectorView<double const> ti_plus,   // input bias ratio
@@ -487,8 +495,8 @@ void LambdaRankGetGradientMAP(Context const* ctx, std::int32_t iter,
   auto delta_map = [=] XGBOOST_DEVICE(float y_high, float y_low, std::size_t rank_high,
                                       std::size_t rank_low, bst_group_t g) {
     if (rank_high > rank_low) {
-      thrust::swap(rank_high, rank_low);
-      thrust::swap(y_high, y_low);
+      cuda::std::swap(rank_high, rank_low);
+      cuda::std::swap(y_high, y_low);
     }
     auto cnt = d_gptr[g + 1] - d_gptr[g];
     auto g_n_rel = d_n_rel.subspan(d_gptr[g], cnt);
@@ -497,13 +505,15 @@ void LambdaRankGetGradientMAP(Context const* ctx, std::int32_t iter,
     return d;
   };
   if (p_cache->Param().lambdarank_score_normalization) {
-    Launch<true>(ctx, iter, predt, info, p_cache, delta_map, ti_plus, tj_minus, li, lj, out_gpair);
+    Launch<true>(ctx, seed, predt, info, p_cache, d_sorted_idx, delta_map, ti_plus, tj_minus, li,
+                 lj, out_gpair);
   } else {
-    Launch<false>(ctx, iter, predt, info, p_cache, delta_map, ti_plus, tj_minus, li, lj, out_gpair);
+    Launch<false>(ctx, seed, predt, info, p_cache, d_sorted_idx, delta_map, ti_plus, tj_minus, li,
+                  lj, out_gpair);
   }
 }
 
-void LambdaRankGetGradientPairwise(Context const* ctx, std::int32_t iter,
+void LambdaRankGetGradientPairwise(Context const* ctx, std::uint32_t seed,
                                    HostDeviceVector<float> const& predt, const MetaInfo& info,
                                    std::shared_ptr<ltr::RankingCache> p_cache,
                                    linalg::VectorView<double const> ti_plus,   // input bias ratio
@@ -516,22 +526,25 @@ void LambdaRankGetGradientPairwise(Context const* ctx, std::int32_t iter,
   info.labels.SetDevice(device);
   predt.SetDevice(device);
 
+  auto const rank_idx = p_cache->SortedIdx(ctx, predt.ConstDeviceSpan());
   auto delta = [] XGBOOST_DEVICE(float, float, std::size_t, std::size_t, bst_group_t) {
     return 1.0;
   };
 
   if (p_cache->Param().lambdarank_score_normalization) {
-    Launch<true>(ctx, iter, predt, info, p_cache, delta, ti_plus, tj_minus, li, lj, out_gpair);
+    Launch<true>(ctx, seed, predt, info, p_cache, rank_idx, delta, ti_plus, tj_minus, li, lj,
+                 out_gpair);
   } else {
-    Launch<false>(ctx, iter, predt, info, p_cache, delta, ti_plus, tj_minus, li, lj, out_gpair);
+    Launch<false>(ctx, seed, predt, info, p_cache, rank_idx, delta, ti_plus, tj_minus, li, lj,
+                  out_gpair);
   }
 }
 
 struct ReduceOp {
-    template <typename Tup>
-    Tup XGBOOST_DEVICE operator()(Tup const& l, Tup const& r) const {
-    return thrust::make_tuple(thrust::get<0>(l) + thrust::get<0>(r),
-                              thrust::get<1>(l) + thrust::get<1>(r));
+  template <typename Tup>
+  Tup XGBOOST_DEVICE operator()(Tup const& l, Tup const& r) const {
+    return cuda::std::make_tuple(cuda::std::get<0>(l) + cuda::std::get<0>(r),
+                                 cuda::std::get<1>(l) + cuda::std::get<1>(r));
   }
 };
 
@@ -579,18 +592,17 @@ void LambdaRankUpdatePositionBias(Context const* ctx, linalg::VectorView<double 
     return l_it;
   };
   auto li_it =
-      dh::MakeTransformIterator<double>(thrust::make_counting_iterator(0ul), make_iter(li_full));
+      dh::MakeTransformIterator<double>(dh::make_counting_iterator(0ul), make_iter(li_full));
   auto lj_it =
-      dh::MakeTransformIterator<double>(thrust::make_counting_iterator(0ul), make_iter(lj_full));
+      dh::MakeTransformIterator<double>(dh::make_counting_iterator(0ul), make_iter(lj_full));
   // k segments, each segment has size n_groups.
   auto key_it = dh::MakeTransformIterator<std::size_t>(
-      thrust::make_counting_iterator(0ul),
-      [=] XGBOOST_DEVICE(std::size_t i) { return i * n_groups; });
-  auto val_it = thrust::make_zip_iterator(thrust::make_tuple(li_it, lj_it));
+      dh::make_counting_iterator(0ul), [=] XGBOOST_DEVICE(std::size_t i) { return i * n_groups; });
+  auto val_it = thrust::make_zip_iterator(cuda::std::make_tuple(li_it, lj_it));
   auto out_it =
-      thrust::make_zip_iterator(thrust::make_tuple(li.Values().data(), lj.Values().data()));
+      thrust::make_zip_iterator(cuda::std::make_tuple(li.Values().data(), lj.Values().data()));
 
-  auto init = thrust::make_tuple(0.0, 0.0);
+  auto init = cuda::std::make_tuple(0.0, 0.0);
   std::size_t bytes;
   dh::safe_cuda(cub::DeviceSegmentedReduce::Reduce(nullptr, bytes, val_it, out_it, k, key_it,
                                                    key_it + 1, ReduceOp{}, init,
@@ -600,7 +612,7 @@ void LambdaRankUpdatePositionBias(Context const* ctx, linalg::VectorView<double 
                                                    key_it, key_it + 1, ReduceOp{}, init,
                                                    ctx->CUDACtx()->Stream()));
 
-  thrust::for_each_n(ctx->CUDACtx()->CTP(), thrust::make_counting_iterator(0ul), li.Size(),
+  thrust::for_each_n(ctx->CUDACtx()->CTP(), dh::make_counting_iterator(0ul), li.Size(),
                      [=] XGBOOST_DEVICE(std::size_t i) mutable {
                        if (li(0) >= Eps64()) {
                          ti_plus(i) = std::pow(li(i) / li(0), regularizer);

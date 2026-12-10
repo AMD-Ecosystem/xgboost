@@ -1,9 +1,9 @@
 import itertools
 import json
 import os
-import tempfile
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, List, Tuple
+from pathlib import Path
+from typing import Any, List, Optional, Tuple
 
 import numpy as np
 import pytest
@@ -84,7 +84,7 @@ def test_num_parallel_tree() -> None:
 @pytest.mark.skipif(**tm.no_pandas())
 @pytest.mark.skipif(**tm.no_cudf())
 @pytest.mark.skipif(**tm.no_sklearn())
-def test_categorical() -> None:
+def test_categorical(tmp_path: Path) -> None:
     import cudf
     import cupy as cp
     import pandas as pd
@@ -97,7 +97,6 @@ def test_categorical() -> None:
     clf = xgb.XGBClassifier(
         tree_method="hist",
         device="cuda",
-        enable_categorical=True,
         n_estimators=10,
     )
     X = pd.DataFrame(X.todense()).astype("category")
@@ -105,24 +104,21 @@ def test_categorical() -> None:
         X[c] = X[c].cat.rename_categories(int)
     clf.fit(X, y)
 
-    with tempfile.TemporaryDirectory() as tempdir:
-        model = os.path.join(tempdir, "categorial.json")
-        clf.save_model(model)
+    model = tmp_path / "categorial.json"
+    clf.save_model(model)
 
-        with open(model) as fd:
-            categorical = json.load(fd)
-            categories_sizes = np.array(
-                categorical["learner"]["gradient_booster"]["model"]["trees"][0][
-                    "categories_sizes"
-                ]
-            )
-            assert categories_sizes.shape[0] != 0
-            np.testing.assert_allclose(categories_sizes, 1)
+    with open(model) as fd:
+        categorical = json.load(fd)
+        categories_sizes = np.array(
+            categorical["learner"]["gradient_booster"]["model"]["trees"][0][
+                "categories_sizes"
+            ]
+        )
+        assert categories_sizes.shape[0] != 0
+        np.testing.assert_allclose(categories_sizes, 1)
 
     def check_predt(X: Any, y: List[float]) -> None:
-        reg = xgb.XGBRegressor(
-            tree_method="hist", enable_categorical=True, n_estimators=64, device="cuda"
-        )
+        reg = xgb.XGBRegressor(tree_method="hist", n_estimators=64, device="cuda")
         reg.fit(X, y)
         predts = reg.predict(X)
         booster = reg.get_booster()
@@ -273,10 +269,14 @@ def test_custom_objective(
 
 
 @pytest.mark.skipif(**tm.no_cudf())
-def test_ranking_qid_df() -> None:
+@pytest.mark.parametrize("early_stopping_rounds", [None, 4])
+@pytest.mark.parametrize("custom_metric", [False, True])
+def test_ranking_qid_df(
+    early_stopping_rounds: Optional[int], custom_metric: bool
+) -> None:
     import cudf
 
-    run_ranking_qid_df(cudf, "hist", "cuda")
+    run_ranking_qid_df(cudf, "hist", "cuda", early_stopping_rounds, custom_metric)
 
 
 @pytest.mark.skipif(**tm.no_pandas())

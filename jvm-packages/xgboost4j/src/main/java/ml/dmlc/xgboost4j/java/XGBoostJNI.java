@@ -52,7 +52,7 @@ public class XGBoostJNI {
 
   public final static native String XGBGetLastError();
 
-  public final static native int XGDMatrixCreateFromFile(String fname, int silent, long[] out);
+  public final static native int XGDMatrixCreateFromURI(String uri, int silent, long[] out);
 
   final static native int XGDMatrixCreateFromDataIter(java.util.Iterator<DataBatch> iter,
       String cache_info, float missing, long[] out);
@@ -89,7 +89,7 @@ public class XGBoostJNI {
 
   /**
    * Set the feature information
-   * 
+   *
    * @param handle the DMatrix native address
    * @param field  "feature_names" or "feature_types"
    * @param values an array of string
@@ -111,6 +111,8 @@ public class XGBoostJNI {
 
   public final static native int XGBoosterSetParam(long handle, String name, String value);
 
+  public final static native int XGBoosterSetParams(long handle, String config);
+
   public final static native int XGBoosterUpdateOneIter(long handle, int iter, long dtrain);
 
   public final static native int XGBoosterTrainOneIter(long handle, long dtrain, int iter, float[] grad,
@@ -119,8 +121,8 @@ public class XGBoostJNI {
   public final static native int XGBoosterEvalOneIter(long handle, int iter, long[] dmats,
       String[] evnames, String[] eval_info);
 
-  public final static native int XGBoosterPredict(long handle, long dmat, int option_mask,
-      int ntree_limit, float[][] predicts);
+  public final static native int XGBoosterPredictFromDMatrix(long handle, long dmat,
+      int predict_type, int iteration_end, boolean training, float[][] predicts);
 
   public final static native int XGBoosterPredictFromDense(long handle, float[] data,
       long nrow, long ncol, float missing, int iteration_begin, int iteration_end, int predict_type, float[] margin,

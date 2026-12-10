@@ -39,14 +39,18 @@ After 1.4 release, we added a new parameter called ``strict_shape``, one can set
 
   Output is a 3-dim array, with ``(rows, groups, columns + 1)`` as shape.  Whether
   ``approx_contribs`` is used does not change the output shape. If the strict shape
-  parameter is not set, it can be a 2 or 3 dimension array depending on whether
-  multi-class model is being used.
+  parameter is not set, it can be a 2 or 3 dimension array depending on whether multi-class
+  model is being used. See `Lundberg et al. (2018)`_ for the original TreeSHAP feature
+  attribution method. When ``approx_contribs`` is ``False``, XGBoost uses the
+  ``QuadratureTreeSHAP`` implementation described by `Wettenstein et al. (2026)`_ for exact
+  TreeSHAP feature attributions on both CPU and GPU. When ``approx_contribs`` is ``True``,
+  XGBoost uses an approximate contribution method on CPU; the GPU predictor does not
+  implement approximated contributions.
 
 - When using ``pred_interactions`` with ``strict_shape`` set to ``True``:
 
   Output is a 4-dim array, with ``(rows, groups, columns + 1, columns + 1)`` as shape.
-  Like the predict contribution case, whether ``approx_contribs`` is used does not change
-  the output shape.  If strict shape is set to False, it can have 3 or 4 dims depending on
+  ``approx_contribs`` is deprecated for interactions and raises an error.  If strict shape is set to False, it can have 3 or 4 dims depending on
   the underlying model.
 
 - When using ``pred_leaf`` with ``strict_shape`` set to ``True``:
@@ -55,7 +59,10 @@ After 1.4 release, we added a new parameter called ``strict_shape``, one can set
   as shape.  ``n_trees_in_forest`` is specified by the ``numb_parallel_tree`` during
   training.  When strict shape is set to False, output is a 2-dim array with last 3 dims
   concatenated into 1.  Also the last dimension is dropped if it equals to 1. When using
-  ``apply`` method in scikit learn interface, this is set to False by default.
+  ``apply`` method in scikit learn interface, this is set to False by default. Strict
+  shape is not supported for vector-leaf trees or models that mix scalar- and vector-leaf
+  trees, since they can contain different numbers of trees in each iteration. Use
+  ``strict_shape=False`` for these models.
 
 
 For R package, when ``strict_shape`` is specified, an ``array`` is returned, with the same
@@ -191,3 +198,5 @@ More information and examples are given in the `Concrete ML documentation`_.
 .. _Zama: https://www.zama.ai/
 .. _Concrete ML: https://github.com/zama-ai/concrete-ml
 .. _Concrete ML documentation: https://docs.zama.ai/concrete-ml
+.. _Lundberg et al. (2018): https://arxiv.org/abs/1802.03888
+.. _Wettenstein et al. (2026): https://arxiv.org/abs/2605.04497

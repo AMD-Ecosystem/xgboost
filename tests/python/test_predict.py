@@ -10,8 +10,40 @@ from scipy import sparse
 
 import xgboost as xgb
 from xgboost import testing as tm
-from xgboost.testing.data import get_california_housing, np_dtypes, pd_dtypes
-from xgboost.testing.predict import run_base_margin_vs_base_score, run_predict_leaf
+from xgboost.testing.data import np_dtypes, pd_dtypes
+from xgboost.testing.predict import (
+    predict_shape_cases,
+    run_base_margin_vs_base_score,
+    run_predict_leaf,
+    run_predict_shape,
+)
+
+
+def test_inplace_predict_masked_array() -> None:
+    data = np.array([[1.0, 2.0], [3.0, 999.0], [5.0, 6.0]], dtype=np.float32)
+    dtrain = xgb.DMatrix(data, label=[0.0, 1.0, 0.0])
+    booster = xgb.train({"tree_method": "hist", "max_depth": 1}, dtrain, 1)
+    masked = np.ma.array(data, mask=[[False, False], [False, True], [False, False]])
+    with pytest.raises(ValueError, match="Masked array is not supported"):
+        booster.inplace_predict(masked)
+
+    np.testing.assert_array_equal(
+        booster.inplace_predict(np.ma.array(data)), booster.inplace_predict(data)
+    )
+
+
+@pytest.mark.parametrize("CSR", [sparse.csr_matrix, sparse.csr_array])
+def test_inplace_predict_csr(CSR: Type) -> None:
+    rng = np.random.default_rng(2026)
+    X = rng.normal(size=(128, 8))
+    X[rng.random(X.shape) < 0.6] = 0.0
+    y = rng.normal(size=128)
+    X = CSR(X)
+    booster = xgb.train({"tree_method": "hist"}, xgb.DMatrix(X, y), 4)
+
+    np.testing.assert_allclose(
+        booster.inplace_predict(X), booster.predict(xgb.DMatrix(X)), rtol=1e-6
+    )
 
 
 def run_threaded_predict(X, rows, predict_func):
@@ -30,46 +62,16 @@ def run_threaded_predict(X, rows, predict_func):
         assert f.result()
 
 
-@pytest.mark.parametrize("DMatrixT", [xgb.DMatrix, xgb.QuantileDMatrix])
+@pytest.mark.parametrize(
+    "DMatrixT", [xgb.DMatrix, xgb.QuantileDMatrix, xgb.ExtMemQuantileDMatrix]
+)
 def test_predict_leaf(DMatrixT: Type[xgb.DMatrix]) -> None:
     run_predict_leaf("cpu", DMatrixT)
 
 
-def test_predict_shape():
-    X, y = get_california_housing()
-    reg = xgb.XGBRegressor(n_estimators=1)
-    reg.fit(X, y)
-    predt = reg.get_booster().predict(xgb.DMatrix(X), strict_shape=True)
-    assert len(predt.shape) == 2
-    assert predt.shape[0] == X.shape[0]
-    assert predt.shape[1] == 1
-
-    contrib = reg.get_booster().predict(
-        xgb.DMatrix(X), pred_contribs=True, strict_shape=True
-    )
-    assert len(contrib.shape) == 3
-    assert contrib.shape[1] == 1
-
-    contrib = reg.get_booster().predict(
-        xgb.DMatrix(X), pred_contribs=True, approx_contribs=True
-    )
-    assert len(contrib.shape) == 2
-    assert contrib.shape[1] == X.shape[1] + 1
-
-    interaction = reg.get_booster().predict(
-        xgb.DMatrix(X), pred_interactions=True, approx_contribs=True
-    )
-    assert len(interaction.shape) == 3
-    assert interaction.shape[1] == X.shape[1] + 1
-    assert interaction.shape[2] == X.shape[1] + 1
-
-    interaction = reg.get_booster().predict(
-        xgb.DMatrix(X), pred_interactions=True, approx_contribs=True, strict_shape=True
-    )
-    assert len(interaction.shape) == 4
-    assert interaction.shape[1] == 1
-    assert interaction.shape[2] == X.shape[1] + 1
-    assert interaction.shape[3] == X.shape[1] + 1
+@pytest.mark.parametrize("case", predict_shape_cases("cpu"))
+def test_predict_shape(case: str) -> None:
+    run_predict_shape("cpu", case)
 
 
 def test_base_margin_vs_base_score() -> None:
@@ -125,8 +127,23 @@ class TestInplacePredict:
 
         np.testing.assert_allclose(predt_from_dmatrix, predt_from_array)
 
-        with pytest.raises(ValueError):
-            booster.predict(test, iteration_range=(0, booster.num_boosted_rounds() + 2))
+        n_rounds = booster.num_boosted_rounds()
+        for invalid_range in [
+            (0, n_rounds + 2),
+            (-1, 0),
+            (n_rounds + 1, 0),
+            (100_000_000, 0),
+            (2, 1),
+            (0, -1),
+        ]:
+            with pytest.raises(
+                xgb.core.XGBoostError, match="Out of range for tree layers"
+            ):
+                booster.predict(test, iteration_range=invalid_range)
+            with pytest.raises(
+                xgb.core.XGBoostError, match="Out of range for tree layers"
+            ):
+                booster.inplace_predict(X[:10, ...], iteration_range=invalid_range)
 
         default = booster.predict(test)
 
@@ -213,7 +230,7 @@ class TestInplacePredict:
             if isinstance(orig, pd.DataFrame) and is_bool_dtype(dtypes.iloc[0]):
                 continue
             y = np.arange(x.shape[0])
-            Xy = xgb.DMatrix(orig, y, enable_categorical=True)
+            Xy = xgb.DMatrix(orig, y)
             booster = xgb.train({"tree_method": "hist"}, Xy, num_boost_round=1)
             predt_orig = booster.inplace_predict(orig)
             predt = booster.inplace_predict(x)

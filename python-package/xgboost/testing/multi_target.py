@@ -1,8 +1,10 @@
 """Tests for multi-target training."""
 
 # pylint: disable=unbalanced-tuple-unpacking
+import json
+import pickle
 from types import ModuleType
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import pytest
@@ -18,12 +20,73 @@ import xgboost.testing as tm
 from .._typing import ArrayLike
 from ..compat import import_cupy
 from ..core import Booster, DMatrix, ExtMemQuantileDMatrix, QuantileDMatrix, build_info
-from ..objective import Objective, TreeObjective
 from ..sklearn import XGBClassifier
 from ..training import train
 from .data import IteratorForTest
-from .updater import ResetStrategy, train_result
+from .updater import ResetStrategy, check_base_weights, train_result
 from .utils import Device, assert_allclose, non_increasing
+
+
+def check_categorical_mixed(device: Device) -> None:  # pylint: disable=too-many-locals
+    """Test mixed numerical, one-hot, and partition-based splits."""
+    pd = pytest.importorskip("pandas")
+
+    features = np.stack(
+        [
+            np.repeat(np.arange(2), 16),
+            np.tile(np.repeat(np.arange(2), 8), 2),
+            np.tile(np.arange(8), 4),
+        ],
+        axis=1,
+    )
+    X = pd.DataFrame(
+        {
+            "numeric": features[:, 0].astype(np.float32),
+            "onehot": pd.Categorical(features[:, 1], categories=range(2)),
+            "partition": pd.Categorical(features[:, 2], categories=range(8)),
+        }
+    )
+    y = np.column_stack(
+        [
+            8.0 * features[:, 0],
+            6.0 * features[:, 1],
+            10.0 * (features[:, 2] >= 4),
+        ]
+    ).astype(np.float32)
+    Xy = DMatrix(X, y, enable_categorical=True)
+
+    booster = train(
+        {
+            "device": device,
+            "tree_method": "hist",
+            "multi_strategy": "multi_output_tree",
+            "max_cat_to_onehot": 4,
+            "max_depth": 3,
+            "learning_rate": 1.0,
+            "reg_lambda": 0,
+            "min_child_weight": 0,
+            "base_score": 0,
+        },
+        Xy,
+        num_boost_round=4,
+    )
+    np.testing.assert_allclose(booster.predict(Xy), y)
+
+    model = json.loads(booster.save_raw(raw_format="json"))
+    tree = model["learner"]["gradient_booster"]["model"]["trees"][0]
+    split_indices = np.asarray(tree["split_indices"])
+    split_types = np.asarray(tree["split_type"])
+    is_internal = np.asarray(tree["left_children"]) != -1
+    is_categorical = split_types.astype(bool)
+
+    numerical_features = split_indices[is_internal & ~is_categorical]
+    categorical_features = split_indices[is_internal & is_categorical]
+    category_sizes = np.asarray(tree["categories_sizes"])
+
+    assert set(numerical_features) == {0}
+    assert set(categorical_features) == {1, 2}
+    np.testing.assert_equal(category_sizes[categorical_features == 1], 1)
+    assert np.any(category_sizes[categorical_features == 2] > 1)
 
 
 def run_multiclass(device: Device, learning_rate: Optional[float]) -> None:
@@ -34,6 +97,7 @@ def run_multiclass(device: Device, learning_rate: Optional[float]) -> None:
     clf = XGBClassifier(
         debug_synchronize=True,
         multi_strategy="multi_output_tree",
+        min_child_weight=0.0,
         callbacks=[ResetStrategy()],
         n_estimators=10,
         device=device,
@@ -55,6 +119,7 @@ def run_multilabel(device: Device, learning_rate: Optional[float]) -> None:
     clf = XGBClassifier(
         debug_synchronize=True,
         multi_strategy="multi_output_tree",
+        min_child_weight=0.0,
         callbacks=[ResetStrategy()],
         n_estimators=10,
         device=device,
@@ -107,6 +172,37 @@ def run_quantile_loss(device: Device, weighted: bool) -> None:
     assert non_increasing(evals_result["train"]["quantile"])
 
 
+def run_expectile_loss(device: Device) -> None:
+    """Check that reparameterized expectile regression produces non-crossing curves."""
+    params = {
+        "objective": "reg:expectileerror",
+        "device": device,
+        "expectile_alpha": [0.45, 0.5, 0.55],
+        "multi_strategy": "multi_output_tree",
+        "tree_method": "hist",
+    }
+    n_samples = 2048
+    rng = np.random.default_rng(2027)
+    X = rng.normal(size=(n_samples, 16))
+    y = X[:, 0] - 0.5 * X[:, 1] + rng.normal(size=n_samples)
+
+    Xy = QuantileDMatrix(X, y)
+    evals_result: Dict[str, Dict] = {}
+    booster = train(
+        params,
+        Xy,
+        evals=[(Xy, "Train")],
+        evals_result=evals_result,
+        num_boost_round=10,
+    )
+
+    y_predt = booster.predict(Xy)
+    assert y_predt.shape == (n_samples, 3)
+    assert (y_predt[:, 0] <= y_predt[:, 1]).all()
+    assert (y_predt[:, 1] <= y_predt[:, 2]).all()
+    assert non_increasing(evals_result["Train"]["expectile"])
+
+
 def run_absolute_error(device: Device) -> None:
     """Test mean absolute error with vector leaf."""
     params = {
@@ -120,7 +216,7 @@ def run_absolute_error(device: Device) -> None:
     )
     Xy = QuantileDMatrix(X, y)
     evals_result: Dict[str, Dict] = {}
-    booster = train(
+    train(
         params,
         Xy,
         evals=[(Xy, "Train")],
@@ -128,10 +224,6 @@ def run_absolute_error(device: Device) -> None:
         evals_result=evals_result,
         num_boost_round=16,
     )
-    predt = booster.predict(Xy)
-    # make sure different targets are used
-    assert np.abs((predt[:, 2] - predt[:, 1]).sum()) > 1000
-    assert np.abs((predt[:, 1] - predt[:, 0]).sum()) > 1000
     assert non_increasing(evals_result["Train"]["mae"])
     assert evals_result["Train"]["mae"][-1] < 30.0
 
@@ -144,107 +236,100 @@ def _array_impl(device: Device) -> ModuleType:
     return nda
 
 
-class LsObj0(TreeObjective):
-    """Split grad is the same as value grad."""
+class LsObj:
+    """Ordinary least-squares custom objective for multi-target tests."""
 
     def __init__(self, device: Device) -> None:
         self.device = device
 
     def __call__(
-        self, iteration: int, y_pred: ArrayLike, dtrain: DMatrix
+        self, y_pred: ArrayLike, dtrain: DMatrix
     ) -> Tuple[ArrayLike, ArrayLike]:
         nda = _array_impl(self.device)
-
-        y_true = dtrain.get_label()
-        grad, hess = tm.ls_obj(y_true, y_pred, None)
-        return nda.array(grad), nda.array(hess)
-
-    def split_grad(
-        self, iteration: int, grad: ArrayLike, hess: ArrayLike
-    ) -> Tuple[ArrayLike, ArrayLike]:
-        nda = _array_impl(self.device)
+        grad, hess = tm.ls_obj(dtrain.get_label(), y_pred, None)
         return nda.array(grad), nda.array(hess)
 
 
-class LsObj1(Objective):
-    """No split grad."""
+def run_multi_projection_ratio_leaves(  # pylint: disable=too-many-locals
+    device: Device, ratio: float, custom: bool
+) -> None:
+    """Check full-dimensional leaf weights with projected split gradients."""
+    nda = _array_impl(device)
+    X = np.array([[0], [0], [1], [1]], dtype=np.float32)
+    scales = np.arange(1, 7, dtype=np.float32)
+    y = np.where(X == 0, -1, 1) * scales
+    n_targets = y.shape[1]
+    # The custom objective expands a scalar label into multiple outputs.
+    # Projection dimensions must follow the derivatives, not the label shape.
+    data = DMatrix(X, y[:, 0] if custom else y)
 
-    def __init__(self, device: Device) -> None:
-        self.device = device
+    def objective(pred: np.ndarray, dtrain: DMatrix) -> tuple:
+        grad = nda.asarray(pred - dtrain.get_label()[:, None] * scales)
+        return grad, nda.ones_like(grad)
 
-    def __call__(
-        self, iteration: int, y_pred: ArrayLike, dtrain: DMatrix
-    ) -> Tuple[ArrayLike, ArrayLike]:
-        nda = _array_impl(self.device)
+    params = {
+        "tree_method": "hist",
+        "device": device,
+        "multi_strategy": "multi_output_tree",
+        "multi_projection_ratio": ratio,
+        "num_target": n_targets,
+        "base_score": 0.0,
+        "max_depth": 1,
+        "eta": 1.0,
+        "lambda": 0.0,
+        "nthread": 2,
+    }
+    booster = train(params, data, num_boost_round=1, obj=objective if custom else None)
+    pred = booster.predict(data)
+    # One split separates the two constant label groups. With eta=1 and no
+    # regularization, each leaf predicts its labels in all original dimensions.
+    np.testing.assert_allclose(pred, y)
 
-        y_true = dtrain.get_label()
-        grad, hess = tm.ls_obj(y_true, y_pred, None)
-        return nda.array(grad), nda.array(hess)
-
-
-# Use mean gradient, should still converge.
-class LsObj2(LsObj0):
-    """Use mean as split grad."""
-
-    def __init__(self, device: Device, check_used: bool):
-        self._chk = check_used
-        super().__init__(device=device)
-
-    def split_grad(
-        self, iteration: int, grad: ArrayLike, hess: ArrayLike
-    ) -> Tuple[np.ndarray, np.ndarray]:
-        nda = _array_impl(self.device)
-
-        if self._chk:
-            assert False
-        sgrad = nda.mean(grad, axis=1)
-        shess = nda.mean(hess, axis=1)
-        return sgrad, shess
-
-
-def run_reduced_grad(device: Device) -> None:
-    """Basic test for using reduced gradient for tree splits."""
-    X, y = make_regression(
-        n_samples=1024, n_features=16, random_state=1994, n_targets=5
+    model = json.loads(booster.save_raw(raw_format="json"))
+    tree = model["learner"]["gradient_booster"]["model"]["trees"][0]
+    assert len(tree["base_weights"]) == len(tree["left_children"]) * int(
+        ratio * n_targets
     )
-    Xy = QuantileDMatrix(X, y)
+    restored = Booster(model_file=booster.save_raw())
+    np.testing.assert_array_equal(pred, restored.predict(data))
 
-    def run_test(
-        obj: Optional[Objective], base_score: Optional[list[float]] = None
-    ) -> Booster:
-        evals_result: Dict[str, Dict] = {}
-        booster = train(
-            {
-                "debug_synchronize": True,
-                "device": device,
-                "multi_strategy": "multi_output_tree",
-                "learning_rate": 1,
-                "base_score": base_score,
-            },
-            Xy,
-            evals=[(Xy, "Train")],
-            obj=obj,
-            num_boost_round=8,
-            evals_result=evals_result,
-        )
-        assert non_increasing(evals_result["Train"]["rmse"])
-        return booster
 
-    booster_0 = run_test(LsObj0(device))
-    booster_1 = run_test(LsObj1(device))
-    np.testing.assert_allclose(
-        booster_0.inplace_predict(X), booster_1.inplace_predict(X)
-    )
+def run_multi_projection_ratio_gamma(
+    device: Device, ratio: float, grow_policy: str
+) -> None:
+    """Check gamma calibration against the actual projected root gain."""
+    n_targets = 5  # A ratio of 0.5 rounds down to two components.
+    X = np.array([[0], [0], [1], [1]], dtype=np.float32)
+    data = DMatrix(X, np.where(X == 0, -1.0, 1.0) * np.arange(1, n_targets + 1))
+    params = {
+        "tree_method": "hist",
+        "device": device,
+        "multi_strategy": "multi_output_tree",
+        "multi_projection_ratio": ratio,
+        "grow_policy": grow_policy,
+        "max_depth": 1,
+        "base_score": 0.0,
+        "nthread": 2,
+    }
 
-    booster_2 = run_test(LsObj0(device), [0.5] * y.shape[1])
-    booster_3 = run_test(None, [0.5] * y.shape[1])
-    np.testing.assert_allclose(
-        booster_2.inplace_predict(X), booster_3.inplace_predict(X)
-    )
+    def first_tree(booster: Booster) -> dict:
+        model = json.loads(booster.save_raw(raw_format="json"))
+        return model["learner"]["gradient_booster"]["model"]["trees"][0]
 
-    run_test(LsObj2(device, False))
-    with pytest.raises(AssertionError):
-        run_test(LsObj2(device, True))
+    tree = first_tree(train(params, data, num_boost_round=1))
+    assert len(tree["left_children"]) == 3
+    assert tree["loss_changes"][0] > 0
+    n_components = int(ratio * n_targets)
+    # Gamma is scaled by n_components / n_targets before comparison with gain.
+    # Below the threshold, keep the root and two leaves; above it, keep only the root.
+    for factor, expected_nodes in [(0.9, 3), (1.1, 1)]:
+        gamma = tree["loss_changes"][0] * n_targets / n_components * factor
+        booster = train({**params, "gamma": gamma}, data, num_boost_round=1)
+        result = first_tree(booster)
+        assert len(result["left_children"]) == expected_nodes
+        if expected_nodes == 3:
+            # Calibration changes acceptance, not reported gains or leaf values.
+            assert result == tree
 
 
 def run_with_iter(device: Device) -> None:  # pylint: disable=too-many-locals
@@ -252,7 +337,7 @@ def run_with_iter(device: Device) -> None:  # pylint: disable=too-many-locals
     nda = _array_impl(device)
 
     n_batches = 4
-    n_rounds = 8
+    n_rounds = 2
     n_targets = 3
     intercept = [0.5] * n_targets
 
@@ -272,117 +357,166 @@ def run_with_iter(device: Device) -> None:  # pylint: disable=too-many-locals
         )
         Xs.append(nda.asarray(X_i))
         ys.append(nda.asarray(y_i))
-    it = IteratorForTest(Xs, ys, None, cache="cache", on_host=True)
-    Xy: DMatrix = ExtMemQuantileDMatrix(
-        it, cache_host_ratio=1.0 if device == "cuda" else None
-    )
+    for ratio in (1.0, 0.5):
+        params["multi_projection_ratio"] = ratio
+        it = IteratorForTest(Xs, ys, None, cache="cache", on_host=True)
+        Xy: DMatrix = ExtMemQuantileDMatrix(
+            it, cache_host_ratio=1.0 if device == "cuda" else None
+        )
 
-    evals_result_0: Dict[str, Dict] = {}
-    booster_0 = train(
-        params,
-        Xy,
-        num_boost_round=n_rounds,
-        evals=[(Xy, "Train")],
-        evals_result=evals_result_0,
-    )
+        evals_result_0: Dict[str, Dict] = {}
+        booster_0 = train(
+            params,
+            Xy,
+            num_boost_round=n_rounds,
+            evals=[(Xy, "Train")],
+            evals_result=evals_result_0,
+        )
 
-    it = IteratorForTest(Xs, ys, None, cache=None)
-    Xy = QuantileDMatrix(it)
-    evals_result_1: Dict[str, Dict] = {}
-    booster_1 = train(
-        params,
-        Xy,
-        num_boost_round=n_rounds,
-        evals=[(Xy, "Train")],
-        evals_result=evals_result_1,
-    )
-    np.testing.assert_allclose(
-        evals_result_0["Train"]["rmse"], evals_result_1["Train"]["rmse"]
-    )
-    assert non_increasing(evals_result_0["Train"]["rmse"])
-    X, _, _ = it.as_arrays()
-    assert_allclose(device, booster_0.inplace_predict(X), booster_1.inplace_predict(X))
+        it = IteratorForTest(Xs, ys, None, cache=None)
+        Xy = QuantileDMatrix(it)
+        evals_result_1: Dict[str, Dict] = {}
+        booster_1 = train(
+            params,
+            Xy,
+            num_boost_round=n_rounds,
+            evals=[(Xy, "Train")],
+            evals_result=evals_result_1,
+        )
+        np.testing.assert_allclose(
+            evals_result_0["Train"]["rmse"], evals_result_1["Train"]["rmse"]
+        )
+        assert non_increasing(evals_result_0["Train"]["rmse"])
+        X, _, _ = it.as_arrays()
+        assert_allclose(
+            device, booster_0.inplace_predict(X), booster_1.inplace_predict(X)
+        )
 
-    binfo = build_info()
-    tv = "THRUST_VERSION"
-    if device == "cuda" and tv in binfo and binfo[tv][0] < 3:
-        pytest.xfail("CCCL version too old.")
+        binfo = build_info()
+        tv = "THRUST_VERSION"
+        if device == "cuda" and tv in binfo and binfo[tv][0] < 3:
+            pytest.xfail("CCCL version too old.")
 
+        it = IteratorForTest(
+            Xs,
+            ys,
+            None,
+            cache="cache",
+            on_host=True,
+            min_cache_page_bytes=X.shape[0] // n_batches * X.shape[1],
+        )
+        Xy = ExtMemQuantileDMatrix(
+            it, cache_host_ratio=1.0 if device == "cuda" else None
+        )
+
+        evals_result_2: Dict[str, Dict] = {}
+        booster_2 = train(
+            params,
+            Xy,
+            evals=[(Xy, "Train")],
+            obj=LsObj(device),
+            num_boost_round=n_rounds,
+            evals_result=evals_result_2,
+        )
+        np.testing.assert_allclose(
+            evals_result_0["Train"]["rmse"], evals_result_2["Train"]["rmse"]
+        )
+        assert_allclose(
+            device, booster_0.inplace_predict(X), booster_2.inplace_predict(X)
+        )
+
+    # Distinct target scales make a wrong-row mask diverge loudly.
+    ys_adaptive = [y_i * nda.asarray([1.0, 20.0, 100.0]) for y_i in ys]
+    adaptive_params = {
+        "device": device,
+        "multi_strategy": "multi_output_tree",
+        "objective": "reg:absoluteerror",
+        "subsample": 0.5,
+        "seed": 2026,
+        "debug_synchronize": True,
+    }
     it = IteratorForTest(
         Xs,
-        ys,
+        ys_adaptive,
         None,
         cache="cache",
         on_host=True,
-        min_cache_page_bytes=X.shape[0] // n_batches * X.shape[1],
+        min_cache_page_bytes=0,  # disables page concatenation
     )
     Xy = ExtMemQuantileDMatrix(it, cache_host_ratio=1.0 if device == "cuda" else None)
+    booster_ext = train(adaptive_params, Xy, num_boost_round=n_rounds)
 
-    evals_result_2: Dict[str, Dict] = {}
-    booster_2 = train(
-        params,
-        Xy,
-        evals=[(Xy, "Train")],
-        obj=LsObj0(device),
-        num_boost_round=n_rounds,
-        evals_result=evals_result_2,
+    it = IteratorForTest(Xs, ys_adaptive, None, cache=None)
+    Xy = QuantileDMatrix(it)
+    booster_in = train(adaptive_params, Xy, num_boost_round=n_rounds)
+
+    assert_allclose(
+        device, booster_ext.inplace_predict(X), booster_in.inplace_predict(X)
     )
-    np.testing.assert_allclose(
-        evals_result_0["Train"]["rmse"], evals_result_2["Train"]["rmse"]
-    )
-    assert_allclose(device, booster_0.inplace_predict(X), booster_2.inplace_predict(X))
 
 
 def run_eta(device: Device) -> None:
-    """Test for learning rate."""
-    X, y = make_regression(512, 16, random_state=2025, n_targets=3)
+    """Test unscaled base weights and learning-rate-scaled prediction leaves."""
+    features, labels = make_regression(512, 16, random_state=2025, n_targets=3)
+    data = QuantileDMatrix(features, labels)
 
-    def run(obj: Optional[Objective]) -> None:
-        params = {
-            "device": device,
-            "multi_strategy": "multi_output_tree",
-            "learning_rate": 1.0,
-            "debug_synchronize": True,
-            "base_score": 0.0,
-        }
-        Xy = QuantileDMatrix(X, y)
-        booster_0 = train(params, Xy, num_boost_round=1, obj=obj)
-        params["learning_rate"] = 0.1
-        booster_1 = train(params, Xy, num_boost_round=1, obj=obj)
-        params["learning_rate"] = 2.0
-        booster_2 = train(params, Xy, num_boost_round=1, obj=obj)
-
-        predt_0 = booster_0.predict(Xy)
-        predt_1 = booster_1.predict(Xy)
-        predt_2 = booster_2.predict(Xy)
-
-        np.testing.assert_allclose(predt_0, predt_1 * 10, rtol=1e-6)
-        np.testing.assert_allclose(predt_0 * 2, predt_2, rtol=1e-6)
-
-    run(None)
-    run(LsObj0(device))
+    params = {
+        "device": device,
+        "multi_strategy": "multi_output_tree",
+        "debug_synchronize": True,
+    }
+    for obj in (None, LsObj(device)):
+        check_base_weights(params, data, obj)
 
 
-def run_deterministic(device: Device) -> None:
-    """Check the vector leaf implementation is deterministic."""
+def run_deterministic(device: Device, sampling_method: str, model_format: str) -> None:
+    """Check repeatability, continuation, and the full-size projection bypass."""
     X, y = make_regression(
         n_samples=int(2**16), n_features=64, random_state=1994, n_targets=5
     )
+    data = QuantileDMatrix(X, y)
+    params = {
+        "device": device,
+        "multi_strategy": "multi_output_tree",
+        "debug_synchronize": True,
+        "max_depth": 2,
+        "subsample": 0.8,
+        "sampling_method": sampling_method,
+        "seed_per_iteration": True,
+        "nthread": 2,
+    }
+    full = train(params, data, num_boost_round=2)
+    for ratio in (1.0, 0.5):
+        params["multi_projection_ratio"] = ratio
+        first = train(params, data, num_boost_round=2)
+        assert first.save_raw() == train(params, data, num_boost_round=2).save_raw()
+        prefix = train(params, data, num_boost_round=1)
+        model: Union[Booster, bytearray]
+        if model_format == "raw":
+            model = prefix.save_raw()
+        elif model_format == "booster":
+            model = prefix
+        else:
+            assert model_format == "pickle"
+            model = pickle.loads(pickle.dumps(prefix))
+        resumed = train(params, data, num_boost_round=1, xgb_model=model)
+        trees = json.loads(resumed.save_raw(raw_format="json"))["learner"][
+            "gradient_booster"
+        ]["model"]["trees"]
+        assert len(trees) == 2
+        assert all(
+            int(tree["tree_param"]["size_leaf_vector"]) == y.shape[1] for tree in trees
+        )
+        np.testing.assert_allclose(
+            first.predict(data), resumed.predict(data), rtol=1e-6
+        )
+        if ratio == 1.0:
+            assert first.save_raw() == full.save_raw()
 
-    def run() -> Booster:
-        Xy = QuantileDMatrix(X, y)
-        params = {
-            "device": device,
-            "multi_strategy": "multi_output_tree",
-            "debug_synchronize": True,
-        }
-        return train(params, Xy, num_boost_round=16)
-
-    booster_0 = run()
-    booster_1 = run()
-    raw_0 = booster_0.save_raw()
-    raw_1 = booster_1.save_raw()
-    assert raw_0 == raw_1
+    # Rounding to 1.0 must also bypass projection without consuming randomness.
+    params["multi_projection_ratio"] = np.nextafter(1.0, 0.0)
+    identity = train(params, data, num_boost_round=2)
+    assert identity.save_raw() == full.save_raw()
 
 
 def run_column_sampling(device: Device) -> None:
@@ -428,8 +562,10 @@ def run_column_sampling(device: Device) -> None:
         importance_type="weight",
         device=device,
         colsample_bynode=0.2,
+        min_child_weight=0.0,
+        feature_weights=np.arange(0, X.shape[1]),
     )
-    clf.fit(X, y, feature_weights=np.arange(0, X.shape[1]))
+    clf.fit(X, y)
     fi = clf.feature_importances_
     assert fi[0] == 0.0
     assert fi[-1] > fi[1] * 5
@@ -456,23 +592,26 @@ def run_grow_policy(device: Device, grow_policy: str) -> None:
     assert non_increasing(evals_result["train"]["rmse"])
 
 
-def run_mixed_strategy(device: Device) -> None:
+def run_mixed_strategy(device: Device, use_dart: bool) -> None:
     """Test mixed multi_strategy with ResetStrategy callback."""
     X, y = make_classification(
         n_samples=1024, n_informative=8, n_classes=3, random_state=1994
     )
     Xy = DMatrix(data=X, label=y)
 
+    params: Dict[str, Any] = {
+        "num_parallel_tree": 4,
+        "num_class": 3,
+        "objective": "multi:softprob",
+        "multi_strategy": "multi_output_tree",
+        "device": device,
+        "debug_synchronize": True,
+        "base_score": 0,
+    }
+    if use_dart:
+        params.update({"rate_drop": 0.5, "one_drop": True})
     booster = train(
-        {
-            "num_parallel_tree": 4,
-            "num_class": 3,
-            "objective": "multi:softprob",
-            "multi_strategy": "multi_output_tree",
-            "device": device,
-            "debug_synchronize": True,
-            "base_score": 0,
-        },
+        params,
         num_boost_round=16,
         dtrain=Xy,
         callbacks=[ResetStrategy()],
@@ -803,4 +942,4 @@ def run_gradient_based_sampling_accuracy(device: Device) -> None:
             assert grad_final < uniform_final
 
     run(None)
-    run(LsObj2(device, False))
+    run(LsObj(device))

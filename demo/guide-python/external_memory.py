@@ -1,3 +1,4 @@
+# pylint: disable=duplicate-code
 """
 Experimental support for external memory
 ========================================
@@ -22,7 +23,6 @@ required:
 If `device` is `cuda`, following are also needed:
 
 - cupy
-- rmm
 - cuda-python
 
 .. seealso::
@@ -59,7 +59,7 @@ def device_mem_total() -> int:
     """The total number of bytes of memory this GPU has."""
     import cuda.bindings.runtime as cudart
 
-    status, free, total = cudart.cudaMemGetInfo()
+    status, _, total = cudart.cudaMemGetInfo()
     _checkcu(status)
     return total
 
@@ -68,14 +68,15 @@ def make_batches(
     n_samples_per_batch: int,
     n_features: int,
     n_batches: int,
-    tmpdir: str,
+    work_dir: str,
 ) -> List[Tuple[str, str]]:
+    """Write ``n_batches`` synthetic regression batches as `.npy` pairs under ``work_dir``."""
     files: List[Tuple[str, str]] = []
     rng = np.random.RandomState(1994)
     for i in range(n_batches):
         X, y = make_regression(n_samples_per_batch, n_features, random_state=rng)
-        X_path = os.path.join(tmpdir, "X-" + str(i) + ".npy")
-        y_path = os.path.join(tmpdir, "y-" + str(i) + ".npy")
+        X_path = os.path.join(work_dir, "X-" + str(i) + ".npy")
+        y_path = os.path.join(work_dir, "y-" + str(i) + ".npy")
         np.save(X_path, X)
         np.save(y_path, y)
         files.append((X_path, y_path))
@@ -105,6 +106,8 @@ class Iterator(xgboost.DataIter):
             X = np.load(X_path)
             y = np.load(y_path)
         else:
+            import cupy as cp  # pylint: disable=import-outside-toplevel
+
             X = cp.load(X_path)
             y = cp.load(y_path)
 
@@ -168,29 +171,28 @@ def approx_train(it: Iterator) -> None:
     booster.predict(Xy)
 
 
-def main(tmpdir: str, args: argparse.Namespace) -> None:
+def main(work_dir: str, cli_args: argparse.Namespace) -> None:
     """Entry point for training."""
 
     # generate some random data for demo
     files = make_batches(
-        n_samples_per_batch=1024, n_features=17, n_batches=31, tmpdir=tmpdir
+        n_samples_per_batch=1024, n_features=17, n_batches=31, work_dir=work_dir
     )
-    it = Iterator(args.device, files)
+    it = Iterator(cli_args.device, files)
 
     hist_train(it)
     approx_train(it)
 
 
 def setup_async_pool() -> None:
-    """Setup CUDA async pool. As an alternative, the RMM plugin can be used as well. See
-    the `setup_rmm`. This is the same as using the `CudaAsyncMemoryResource` from RMM,
-    but without the RMM dependency.
+    """Set up the CUDA async pool for GPU-based external memory training.
 
     .. versionadded:: 3.2.0
 
     """
-    import cuda.bindings.driver as driver
     import cuda.bindings.runtime as cudart
+    import cupy as cp
+    from cuda.bindings import driver
     from cupy.cuda import MemoryAsyncPool
 
     status, dft_pool = cudart.cudaDeviceGetDefaultMemPool(0)
@@ -209,54 +211,14 @@ def setup_async_pool() -> None:
     cp.cuda.set_allocator(MemoryAsyncPool().malloc)
 
 
-def setup_rmm() -> None:
-    """Setup RMM for GPU-based external memory training.
-
-    It's important to use RMM with `CudaAsyncMemoryResource` or `ArenaMemoryResource`
-    for GPU-based external memory to improve performance. If XGBoost is not built with
-    RMM support, a warning is raised when constructing the `DMatrix`.
-
-    """
-
-    import rmm
-    from rmm.allocators.cupy import rmm_cupy_allocator
-    from rmm.mr import ArenaMemoryResource
-
-    if not xgboost.build_info()["USE_RMM"]:
-        return
-
-    total = device_mem_total()
-
-    mr = rmm.mr.CudaMemoryResource()
-    mr = ArenaMemoryResource(mr, arena_size=int(total * 0.9))
-
-    rmm.mr.set_current_device_resource(mr)
-    # Set the allocator for cupy as well.
-    cp.cuda.set_allocator(rmm_cupy_allocator)
-
-
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
-    parser.add_argument(
-        "--memory_pool",
-        choices=["rmm", "cuda"],
-        default="rmm",
-        help="Use a memory pool for asynchronous memory allocation in XGBoost.",
-    )
     args = parser.parse_args()
     if args.device == "cuda":
-        import cupy as cp
-
-        if args.memory_pool == "rmm":
-            setup_rmm()
-        elif args.memory_pool == "cuda":
-            setup_async_pool()
-        # Make sure XGBoost is using RMM for all allocations.
-        with xgboost.config_context(
-            use_rmm=args.memory_pool == "rmm",
-            use_cuda_async_pool=args.memory_pool == "cuda",
-        ):
+        setup_async_pool()
+        # Make sure XGBoost is using the CUDA async pool for all allocations.
+        with xgboost.config_context(use_cuda_async_pool=True):
             with tempfile.TemporaryDirectory() as tmpdir:
                 main(tmpdir, args)
     else:

@@ -445,14 +445,14 @@ xgb.train <- function(params = xgb.params(), data, nrounds, evals = list(),
 #' - `"reg:absoluteerror"`: Regression with L1 error. When tree model is used, leaf value is refreshed after tree construction. If used in distributed training, the leaf value is calculated as the mean value from all workers, which is not guaranteed to be optimal.
 #'
 #'   Version added: 1.7.0
-#' - `"reg:quantileerror"`: Quantile loss, also known as "pinball loss". See later sections for its parameter and [Quantile Regression](https://xgboost.readthedocs.io/en/latest/python/examples/quantile_regression.html#sphx-glr-python-examples-quantile-regression-py) for a worked example.
+#' - `"reg:quantileerror"`: Quantile loss, also known as "pinball loss". See later sections for its parameter and [Prediction Intervals](https://xgboost.readthedocs.io/en/latest/python/examples/prediction_intervals.html#sphx-glr-python-examples-prediction-intervals-py) for a worked example.
 #'
 #'   Version added: 2.0.0
+#' - `"reg:expectileerror"`: Expectile loss. See later sections for its parameter.
 #' - `"binary:logistic"`: logistic regression for binary classification, output probability
 #' - `"binary:logitraw"`: logistic regression for binary classification, output score before logistic transformation
 #' - `"binary:hinge"`: hinge loss for binary classification. This makes predictions of 0 or 1, rather than producing probabilities.
 #' - `"count:poisson"`: Poisson regression for count data, output mean of Poisson distribution.
-#'   `"max_delta_step"` is set to 0.7 by default in Poisson regression (used to safeguard optimization)
 #' - `"survival:cox"`: Cox regression for right censored survival time data (negative values are considered right censored).
 #'
 #'   Note that predictions are returned on the hazard ratio scale (i.e., as HR = exp(marginal_prediction) in the proportional hazard function `h(t) = h0(t) * HR`).
@@ -565,7 +565,6 @@ xgb.train <- function(params = xgb.params(), data, nrounds, evals = list(),
 #'   - `"grow_quantile_histmaker"`: Grow tree using quantized histogram.
 #'   - `"grow_gpu_hist"`:  Enabled when `tree_method` is set to `"hist"` along with `device="cuda"`.
 #'   - `"grow_gpu_approx"`: Enabled when `tree_method` is set to `"approx"` along with `device="cuda"`.
-#'   - `"sync"`: synchronizes trees in all distributed nodes.
 #'   - `"refresh"`: refreshes tree's statistics and/or leaf values based on the current data. Note that no random subsampling of data rows is performed.
 #'   - `"prune"`: prunes the splits where loss < `min_split_loss` (or `gamma`) and nodes that have depth greater than `max_depth`.
 #'
@@ -605,6 +604,13 @@ xgb.train <- function(params = xgb.params(), data, nrounds, evals = list(),
 #' Version added: 2.0.0
 #'
 #' Note: This parameter is working-in-progress.
+#' @param multi_projection_ratio (for Tree Booster) (default = 1.0)
+#' Fraction of target-gradient dimensions retained by random projection for split search.
+#' Projection requires `multi_strategy = "multi_output_tree"` and `tree_method = "hist"`.
+#'
+#' range: \eqn{(0, 1]}
+#'
+#' Version added: 3.5.0
 #' @param base_score
 #' - The initial prediction score of all instances, global bias
 #' - The parameter is automatically estimated for selected objectives before training. To
@@ -675,12 +681,14 @@ xgb.train <- function(params = xgb.params(), data, nrounds, evals = list(),
 #' Note: if XGBoost was installed from CRAN, it won't have GPU support enabled, thus only `"cpu"` will be available.
 #' To get GPU support, the R package for XGBoost must be installed from source or from the GitHub releases - see
 #' [instructions](https://xgboost.readthedocs.io/en/latest/install.html#r).
+#' @param fail_on_invalid_gpu_id (default= `FALSE`)
+#' Whether to raise an error when the specified CUDA device ordinal is invalid. When set
+#' to `FALSE`, XGBoost replaces a non-negative ordinal that is greater than or equal to the
+#' number of visible GPUs with its value modulo that number. For example,
+#' `device = "cuda:1"` is changed to `device = "cuda:0"` when only one GPU is visible. When
+#' no GPU is visible, XGBoost falls back to the CPU regardless of this setting.
 #' @param disable_default_eval_metric (default= `FALSE`)
 #' Flag to disable default metric. Set to 1 or `TRUE` to disable.
-#' @param use_rmm Whether to use RAPIDS Memory Manager (RMM) to allocate cache GPU
-#' memory. The primary memory is always allocated on the RMM pool when XGBoost is built
-#' (compiled) with the RMM plugin enabled. Valid values are `TRUE` and `FALSE`. See
-#' [Using XGBoost with RAPIDS Memory Manager (RMM) plugin](https://xgboost.readthedocs.io/en/latest/python/rmm-examples/index.html) for details.
 #' @param max_cached_hist_node (for Non-Exact Tree Methods) (default = 65536)
 #' Maximum number of cached nodes for histogram. This can be used with the `"hist"` and the
 #' `"approx"` tree methods.
@@ -689,10 +697,13 @@ xgb.train <- function(params = xgb.params(), data, nrounds, evals = list(),
 #'
 #' - For most of the cases this parameter should not be set except for growing deep
 #'   trees. After 3.0, this parameter affects GPU algorithms as well.
-#' @param max_cat_to_onehot (for Non-Exact Tree Methods)
-#' A threshold for deciding whether XGBoost should use one-hot encoding based split for
-#' categorical data.  When number of categories is lesser than the threshold then one-hot
-#' encoding is chosen, otherwise the categories will be partitioned into children nodes.
+#' - For vector-leaf models with many targets, consider `multi_projection_ratio` to reduce
+#'   histogram memory use.
+#' @param max_cat_to_onehot (for Non-Exact Tree Methods) (default = `2^32 - 1`)
+#' Features with fewer categories than this threshold use one-hot encoding based splits;
+#' otherwise, partition-based splits are used.
+#' Since 3.5.0, all categorical features use one-hot encoding based splits by default. Set this
+#' parameter to `1` to use partitioning, or `4` to restore the previous default behavior.
 #'
 #' Version added: 1.6.0
 #' @param max_cat_threshold (for Non-Exact Tree Methods)
@@ -736,7 +747,7 @@ xgb.train <- function(params = xgb.params(), data, nrounds, evals = list(),
 #' @param num_class Number of classes when using multi-class classification objectives (e.g. `objective="multi:softprob"`)
 #' @param tweedie_variance_power (for Tweedie Regression (`"objective=reg:tweedie"`)) (default=1.5)
 #' - Parameter that controls the variance of the Tweedie distribution `var(y) ~ E(y)^tweedie_variance_power`
-#' - range: \eqn{(1,2)}
+#' - range: \eqn{[1,2)}
 #' - Set closer to 2 to shift towards a gamma distribution
 #' - Set closer to 1 to shift towards a Poisson distribution.
 #' @param huber_slope (for using Pseudo-Huber (`"reg:pseudohubererror`")) (default = 1.0)
@@ -745,6 +756,8 @@ xgb.train <- function(params = xgb.params(), data, nrounds, evals = list(),
 #' A scalar or a list of targeted quantiles (passed as a numeric vector).
 #'
 #' Version added: 2.0.0
+#' @param expectile_alpha (for using Expectile Loss (`"reg:expectileerror"`))
+#' A scalar or a list of targeted expectiles (passed as a numeric vector).
 #' @param aft_loss_distribution (when using AFT Survival Loss (`"survival:aft"`) and Negative Log Likelihood of AFT metric (`"aft-nloglik"`))
 #' Probability Density Function, `"normal"`, `"logistic"`, or `"extreme"`.
 #' @param aft_loss_distribution_scale (when using AFT Survival Loss (`"survival:aft"`) and Negative Log Likelihood of AFT metric (`"aft-nloglik"`))
@@ -815,12 +828,12 @@ xgb.params <- function(
   monotone_constraints = NULL,
   interaction_constraints = NULL,
   multi_strategy = NULL,
+  multi_projection_ratio = NULL,
   base_score = NULL,
   eval_metric = NULL,
   seed_per_iteration = NULL,
   device = NULL,
   disable_default_eval_metric = NULL,
-  use_rmm = NULL,
   max_cached_hist_node = NULL,
   max_cat_to_onehot = NULL,
   max_cat_threshold = NULL,
@@ -835,6 +848,7 @@ xgb.params <- function(
   tweedie_variance_power = NULL,
   huber_slope = NULL,
   quantile_alpha = NULL,
+  expectile_alpha = NULL,
   aft_loss_distribution = NULL,
   aft_loss_distribution_scale = NULL,
   lambdarank_pair_method = NULL,
@@ -843,7 +857,8 @@ xgb.params <- function(
   lambdarank_score_normalization = NULL,
   lambdarank_unbiased = NULL,
   lambdarank_bias_norm = NULL,
-  ndcg_exp_gain = NULL
+  ndcg_exp_gain = NULL,
+  fail_on_invalid_gpu_id = NULL
 ) {
 # nolint end
   out <- as.list(environment())

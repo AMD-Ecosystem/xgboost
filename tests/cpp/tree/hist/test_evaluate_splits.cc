@@ -4,36 +4,33 @@
 #include "../test_evaluate_splits.h"
 
 #include <gtest/gtest.h>
-#include <xgboost/base.h>        // for GradientPairPrecise, Args, Gradie...
+#include <xgboost/base.h>        // for Args, GradientPairPrecise
 #include <xgboost/context.h>     // for Context
-#include <xgboost/data.h>        // for FeatureType, DMatrix, MetaInfo
-#include <xgboost/logging.h>     // for CHECK_EQ
-#include <xgboost/tree_model.h>  // for RegTree, RTreeNodeStat
+#include <xgboost/data.h>        // for FeatureType, MetaInfo
+#include <xgboost/tree_model.h>  // for RegTree
 
-#include <memory>   // for make_shared, shared_ptr, addressof
-#include <numeric>  // for iota
-#include <tuple>    // for make_tuple
+#include <initializer_list>  // for initializer_list
+#include <memory>            // for make_shared, make_unique
+#include <numeric>           // for accumulate, iota
+#include <string>            // for to_string
+#include <tuple>             // for make_tuple
 
-#include "../../../../src/common/hist_util.h"           // for HistCollection, HistogramCuts
 #include "../../../../src/common/random.h"              // for ColumnSampler
-#include "../../../../src/common/row_set.h"             // for RowSetCollection
-#include "../../../../src/data/gradient_index.h"        // for GHistIndexMatrix
-#include "../../../../src/tree/hist/evaluate_splits.h"  // for HistEvaluator, TreeEvaluator
-#include "../../../../src/tree/hist/expand_entry.h"     // for CPUExpandEntry
-#include "../../../../src/tree/hist/hist_cache.h"       // for BoundedHistCollection
+#include "../../../../src/tree/hist/evaluate_splits.h"  // for HistEvaluator
 #include "../../../../src/tree/hist/hist_param.h"       // for HistMakerTrainParam
-#include "../../../../src/tree/param.h"                 // for GradStats, TrainParam
-#include "../../helpers.h"                              // for RandomDataGenerator, AllThreadsFo...
+#include "../../../../src/tree/tree_view.h"             // for ScalarTreeView
+#include "../../helpers.h"  // for SimpleLCG, SimpleRealUniformDistribution
 
 namespace xgboost::tree {
 void TestPartitionBasedSplit::SetUp() {
-  param_.UpdateAllowUnknown(Args{{"min_child_weight", "0"}, {"reg_lambda", "0"}});
+  param_.UpdateAllowUnknown(
+      Args{{"min_child_weight", "0"}, {"reg_lambda", "0"}, {"max_cat_to_onehot", "1"}});
   sorted_idx_.resize(n_bins_);
   std::iota(sorted_idx_.begin(), sorted_idx_.end(), 0);
 
   info_.num_col_ = 1;
+  cuts_ = common::HistogramCuts{1};
 
-  cuts_.cut_ptrs_.Resize(2);
   cuts_.SetCategorical(true, n_bins_);
   auto &h_cuts = cuts_.cut_ptrs_.HostVector();
   h_cuts[0] = 0;
@@ -42,11 +39,9 @@ void TestPartitionBasedSplit::SetUp() {
   h_vals.resize(n_bins_);
   std::iota(h_vals.begin(), h_vals.end(), 0.0);
 
-  cuts_.min_vals_.Resize(1);
-
   Context ctx;
   HistMakerTrainParam hist_param;
-  hist_.Reset(cuts_.TotalBins(), hist_param.MaxCachedHistNodes(ctx.Device()));
+  hist_.Reset(cuts_.TotalBins(), hist_param.MaxCachedHistNodes(ctx.Device(), cuts_.TotalBins()));
   hist_.AllocateHistograms({0});
   auto node_hist = hist_[0];
 
@@ -63,8 +58,8 @@ void TestPartitionBasedSplit::SetUp() {
                                                    GradientPairPrecise parent_sum) {
     int32_t best_thresh = -1;
     float best_score{-std::numeric_limits<float>::infinity()};
-    TreeEvaluator evaluator{param_, static_cast<bst_feature_t>(n_feat), DeviceOrd::CPU()};
-    auto tree_evaluator = evaluator.GetEvaluator<TrainParam>();
+    TreeEvaluator evaluator{param_, static_cast<bst_feature_t>(n_feat), DeviceOrd::CPU(), 1u};
+    auto tree_evaluator = evaluator.GetEvaluator();
     GradientPairPrecise left_sum;
     auto parent_gain = tree_evaluator.CalcGain(0, param_, GradStats{total_gpair_});
     for (size_t i = 0; i < hist.size() - 1; ++i) {
@@ -94,276 +89,283 @@ void TestPartitionBasedSplit::SetUp() {
   } while (std::next_permutation(sorted_idx_.begin(), sorted_idx_.end()));
 }
 
-void TestEvaluateSplits(bool force_read_by_column) {
-  Context ctx;
-  ctx.nthread = 4;
-  int static constexpr kRows = 8, kCols = 16;
-  auto sampler = std::make_shared<common::ColumnSampler>(1u);
-
-  TrainParam param;
-  param.UpdateAllowUnknown(Args{{"min_child_weight", "0"}, {"reg_lambda", "0"}});
-
-  auto dmat = RandomDataGenerator(kRows, kCols, 0).Seed(3).GenerateDMatrix();
-
-  auto evaluator = HistEvaluator{&ctx, &param, dmat->Info(), sampler};
-  BoundedHistCollection hist;
-  std::vector<GradientPair> row_gpairs = {
-      {1.23f, 0.24f}, {0.24f, 0.25f}, {0.26f, 0.27f},  {2.27f, 0.28f},
-      {0.27f, 0.29f}, {0.37f, 0.39f}, {-0.47f, 0.49f}, {0.57f, 0.59f}};
-
-  size_t constexpr kMaxBins = 4;
-  // dense, no missing values
-  GHistIndexMatrix gmat(&ctx, dmat.get(), kMaxBins, 0.5, false);
-  common::RowSetCollection row_set_collection;
-  std::vector<bst_idx_t> &row_indices = *row_set_collection.Data();
-  row_indices.resize(kRows);
-  std::iota(row_indices.begin(), row_indices.end(), 0);
-  row_set_collection.Init();
-
-  HistMakerTrainParam hist_param;
-  hist.Reset(gmat.cut.Ptrs().back(), hist_param.MaxCachedHistNodes(ctx.Device()));
-  hist.AllocateHistograms({0});
-  auto const &elem = row_set_collection[0];
-  common::BuildHist<false>(row_gpairs, common::Span{elem.begin(), elem.end()}, gmat, hist[0],
-                           force_read_by_column);
-
-  // Compute total gradient for all data points
-  GradientPairPrecise total_gpair;
-  for (const auto &e : row_gpairs) {
-    total_gpair += GradientPairPrecise(e);
-  }
-
-  RegTree tree;
-  std::vector<CPUExpandEntry> entries(1);
-  entries.front().nid = 0;
-  entries.front().depth = 0;
-
-  evaluator.InitRoot(GradStats{total_gpair});
-  evaluator.EvaluateSplits(hist, gmat.cut, {}, tree, &entries);
-
-  auto best_loss_chg =
-      evaluator.Evaluator().CalcSplitGain(
-          param, 0, entries.front().split.SplitIndex(),
-          entries.front().split.left_sum, entries.front().split.right_sum) -
-      evaluator.Stats().front().root_gain;
-  ASSERT_EQ(entries.front().split.loss_chg, best_loss_chg);
-  ASSERT_GT(entries.front().split.loss_chg, 16.2f);
-
-  // Assert that's the best split
-  for (size_t i = 1; i < gmat.cut.Ptrs().size(); ++i) {
-    GradStats left, right;
-    for (size_t j = gmat.cut.Ptrs()[i-1]; j < gmat.cut.Ptrs()[i]; ++j) {
-      auto loss_chg =
-          evaluator.Evaluator().CalcSplitGain(param, 0, i - 1, left, right) -
-          evaluator.Stats().front().root_gain;
-      ASSERT_GE(best_loss_chg, loss_chg);
-      left.Add(hist[0][j].GetGrad(), hist[0][j].GetHess());
-      right.SetSubstract(GradStats{total_gpair}, left);
-    }
-  }
-}
-
-TEST(HistEvaluator, Evaluate) {
-  TestEvaluateSplits(false);
-  TestEvaluateSplits(true);
-}
-
-TEST(HistMultiEvaluator, Evaluate) {
-  Context ctx;
-  ctx.nthread = 1;
-
-  TrainParam param;
-  param.Init(Args{{"min_child_weight", "0"}, {"reg_lambda", "0"}});
-  auto sampler = std::make_shared<common::ColumnSampler>(1u);
-
-  std::size_t n_samples = 3;
-  bst_feature_t n_features = 2;
-  bst_target_t n_targets = 2;
-  bst_bin_t n_bins = 2;
-
-  auto p_fmat =
-      RandomDataGenerator{n_samples, n_features, 0.5}.Targets(n_targets).GenerateDMatrix(true);
-
-  HistMultiEvaluator evaluator{&ctx, p_fmat->Info(), &param, sampler};
-  HistMakerTrainParam hist_param;
-  std::vector<BoundedHistCollection> histogram(n_targets);
-  linalg::Vector<GradientPairPrecise> root_sum({2}, DeviceOrd::CPU());
-  for (bst_target_t t{0}; t < n_targets; ++t) {
-    auto &hist = histogram[t];
-    hist.Reset(n_bins * n_features, hist_param.MaxCachedHistNodes(ctx.Device()));
-    hist.AllocateHistograms({0});
-    auto node_hist = hist[0];
-    node_hist[0] = {-0.5, 0.5};
-    node_hist[1] = {2.0, 0.5};
-    node_hist[2] = {0.5, 0.5};
-    node_hist[3] = {1.0, 0.5};
-
-    root_sum(t) += node_hist[0];
-    root_sum(t) += node_hist[1];
-  }
-
-  RegTree tree{n_targets, n_features};
-  auto weight = evaluator.InitRoot(root_sum.HostView());
-  // Compute root sum_hess by summing hessians across all targets
-  float root_sum_hess = 0.0f;
-  for (bst_target_t t{0}; t < n_targets; ++t) {
-    root_sum_hess += static_cast<float>(root_sum.HostView()(t).GetHess());
-  }
-  tree.SetRoot(weight.HostView(), root_sum_hess);
-  auto w = weight.HostView();
-  ASSERT_EQ(w.Size(), n_targets);
-  ASSERT_EQ(w(0), -1.5);
-  ASSERT_EQ(w(1), -1.5);
-
-  common::HistogramCuts cuts;
-  cuts.cut_ptrs_ = {0, 2, 4};
-  cuts.cut_values_ = {0.5, 1.0, 2.0, 3.0};
-  cuts.min_vals_ = {-0.2, 1.8};
-
-  std::vector<MultiExpandEntry> entries(1, {/*nidx=*/0, /*depth=*/0});
-
-  std::vector<BoundedHistCollection const *> ptrs;
-  std::transform(histogram.cbegin(), histogram.cend(), std::back_inserter(ptrs),
-                 [](auto const &h) { return std::addressof(h); });
-
-  evaluator.EvaluateSplits(tree, ptrs, cuts, &entries);
-
-  ASSERT_EQ(entries.front().split.loss_chg, 12.5);
-  ASSERT_EQ(entries.front().split.split_value, 0.5);
-  ASSERT_EQ(entries.front().split.SplitIndex(), 0);
-
-  ASSERT_EQ(sampler->GetFeatureSet(0)->Size(), n_features);
-}
-
-TEST(HistEvaluator, Apply) {
-  Context ctx;
-  ctx.nthread = 4;
-  RegTree tree;
-  int static constexpr kNRows = 8, kNCols = 16;
-  TrainParam param;
-  param.UpdateAllowUnknown(Args{{"min_child_weight", "0"}, {"reg_lambda", "0.0"}});
-  auto dmat = RandomDataGenerator(kNRows, kNCols, 0).Seed(3).GenerateDMatrix();
-  auto sampler = std::make_shared<common::ColumnSampler>(1u);
-  auto evaluator_ = HistEvaluator{&ctx, &param, dmat->Info(), sampler};
-
-  CPUExpandEntry entry{0, 0};
-  entry.split.loss_chg = 10.0f;
-  entry.split.left_sum = GradStats{0.4, 0.6f};
-  entry.split.right_sum = GradStats{0.5, 0.5f};
-
-  evaluator_.ApplyTreeSplit(entry, &tree);
-  ASSERT_EQ(tree.NumExtraNodes(), 2);
-  ASSERT_EQ(tree.Stat(tree[0].LeftChild()).sum_hess, 0.6f);
-  ASSERT_EQ(tree.Stat(tree[0].RightChild()).sum_hess, 0.5f);
-
-  {
-    RegTree tree;
-    entry.split.is_cat = true;
-    entry.split.split_value = 1.0;
-    evaluator_.ApplyTreeSplit(entry, &tree);
-    auto l = entry.split.left_sum;
-    ASSERT_NEAR(tree[1].LeafValue(), -l.sum_grad / l.sum_hess * param.learning_rate, kRtEps);
-    ASSERT_NEAR(tree[2].LeafValue(), -param.learning_rate, kRtEps);
-  }
-}
-
 TEST_F(TestPartitionBasedSplit, CPUHist) {
   Context ctx;
   // check the evaluator is returning the optimal split
   std::vector<FeatureType> ft{FeatureType::kCategorical};
-  auto sampler = std::make_shared<common::ColumnSampler>(1u);
+  auto sampler = std::make_shared<common::ColumnSampler>();
   HistEvaluator evaluator{&ctx, &param_, info_, sampler};
   evaluator.InitRoot(GradStats{total_gpair_});
-  RegTree tree;
   std::vector<CPUExpandEntry> entries(1);
-  evaluator.EvaluateSplits(hist_, cuts_, {ft}, tree, &entries);
-  ASSERT_NEAR(entries[0].split.loss_chg, best_score_, 1e-16);
+  evaluator.EvaluateSplits(hist_, cuts_, {ft}, &entries);
+  ASSERT_FLOAT_EQ(entries[0].split.loss_chg, best_score_);
 }
 
-namespace {
-auto CompareOneHotAndPartition(bool onehot) {
-  Context ctx;
-  int static constexpr kRows = 128, kCols = 1;
-  std::vector<FeatureType> ft(kCols, FeatureType::kCategorical);
+template <bst_target_t split_targets, bst_target_t targets = split_targets>
+struct EvaluatorTestCase {
+  static constexpr bst_target_t kSplitTargets = split_targets;
+  static constexpr bst_target_t kTargets = targets;
+};
 
-  TrainParam param;
-  if (onehot) {
-    // force use one-hot
-    param.UpdateAllowUnknown(
-        Args{{"min_child_weight", "0"}, {"reg_lambda", "0"}, {"max_cat_to_onehot", "100"}});
-  } else {
-    param.UpdateAllowUnknown(
-        Args{{"min_child_weight", "0"}, {"reg_lambda", "0"}, {"max_cat_to_onehot", "1"}});
-  }
+template <typename TestCase>
+class TestHistEvaluator : public ::testing::Test {
+ protected:
+  static constexpr auto kSplitTargets = TestCase::kSplitTargets;
+  static constexpr auto kTargets = TestCase::kTargets;
+  static constexpr bool kScalarTree = kTargets == 1;
+  Context ctx_;
+  TrainParam param_;
+  common::HistogramCuts cuts_ = MakeCutsForTest({0.0, 1.0, 2.0}, {0, 3}, DeviceOrd::CPU());
+  std::vector<FeatureType> ft_{FeatureType::kCategorical};
+  std::unique_ptr<HistEvaluator> evaluator_;
+  std::vector<CPUExpandEntry> entries_;
+  linalg::Vector<float> weight_{{kSplitTargets}, DeviceOrd::CPU()};
+  float root_hess_{0.0f};
 
-  size_t n_cats{2};
-
-  auto dmat =
-      RandomDataGenerator(kRows, kCols, 0).Seed(3).Type(ft).MaxCategory(n_cats).GenerateDMatrix();
-
-  auto sampler = std::make_shared<common::ColumnSampler>(1u);
-  auto evaluator = HistEvaluator{&ctx, &param, dmat->Info(), sampler};
-  std::vector<CPUExpandEntry> entries(1);
-  HistMakerTrainParam hist_param;
-
-  for (auto const &gmat : dmat->GetBatches<GHistIndexMatrix>(&ctx, {32, param.sparse_threshold})) {
-    BoundedHistCollection hist;
-
-    entries.front().nid = 0;
-    entries.front().depth = 0;
-
-    hist.Reset(gmat.cut.TotalBins(), hist_param.MaxCachedHistNodes(ctx.Device()));
-    hist.AllocateHistograms({0});
-    auto node_hist = hist[0];
-
-    CHECK_EQ(node_hist.size(), n_cats);
-    CHECK_EQ(node_hist.size(), gmat.cut.Ptrs().back());
-
-    GradientPairPrecise total_gpair;
-    for (size_t i = 0; i < node_hist.size(); ++i) {
-      node_hist[i] = {static_cast<double>(node_hist.size() - i), 1.0};
-      total_gpair += node_hist[i];
+  // A single histogram/missing sum is repeated across targets; otherwise use each target's data.
+  // hist_data is target-major
+  auto const &Evaluate(std::vector<std::vector<GradientPairPrecise>> const &hist_data,
+                       std::vector<GradientPairPrecise> const &missing = {}, Args args = {}) {
+    param_.UpdateAllowUnknown(Args{{"min_child_weight", "0"},
+                                   {"reg_lambda", "0"},
+                                   {"reg_alpha", "0"},
+                                   {"max_delta_step", "0"},
+                                   {"max_cat_to_onehot", "1"},
+                                   {"max_cat_threshold", "64"}});
+    param_.UpdateAllowUnknown(args);
+    MetaInfo info;
+    info.num_col_ = ft_.size();
+    auto sampler = std::make_shared<common::ColumnSampler>();
+    evaluator_ = std::make_unique<HistEvaluator>(&ctx_, info, &param_, kSplitTargets, sampler);
+    std::vector<BoundedHistCollection> hist(kSplitTargets);
+    std::vector<BoundedHistCollection const *> ptrs;
+    linalg::Vector<GradientPairPrecise> parent({kSplitTargets}, ctx_.Device());
+    root_hess_ = 0.0f;
+    for (bst_target_t t = 0; t < kSplitTargets; ++t) {
+      auto const &bins = hist_data.at(hist_data.size() == 1 ? 0 : t);
+      CHECK_EQ(bins.size(), cuts_.TotalBins());
+      hist[t].Reset(cuts_.TotalBins(), 2);
+      hist[t].AllocateHistograms({0});
+      std::copy(bins.begin(), bins.end(), hist[t][0].begin());
+      ptrs.push_back(&hist[t]);
+      auto sum = missing.empty() ? GradientPairPrecise{} : missing.at(missing.size() == 1 ? 0 : t);
+      parent(t) = std::accumulate(bins.begin(), bins.begin() + cuts_.Ptrs()[1], sum);
+      root_hess_ += parent(t).GetHess();
     }
-    RegTree tree;
-    evaluator.InitRoot(GradStats{total_gpair});
-    evaluator.EvaluateSplits(hist, gmat.cut, ft, tree, &entries);
+    entries_.assign(1, CPUExpandEntry{0, 0});
+    weight_ = evaluator_->InitRoot(parent.HostView());
+    for (bst_target_t t = 0; t < kSplitTargets; ++t) {
+      EXPECT_FLOAT_EQ(weight_(t), CalcWeight(param_, parent(t)));
+    }
+    evaluator_->EvaluateSplits(ptrs, cuts_, ft_, &entries_);
+    EXPECT_EQ(sampler->GetFeatureSet(&ctx_, 0)->Size(), ft_.size());
+    return entries_.front().split;
   }
-  return entries.front();
+
+  void CheckCategories(std::initializer_list<bool> expected) {
+    auto const &split = entries_.front().split;
+    ASSERT_TRUE(split.is_cat);
+    common::KCatBitField bits{split.cat_bits};
+    bst_cat_t cat = 0;
+    for (bool selected : expected) {
+      EXPECT_EQ(bits.Check(cat++), selected);
+    }
+  }
+
+  void CheckApply() {
+    RegTree tree{kTargets, static_cast<bst_feature_t>(ft_.size())};
+    if constexpr (kScalarTree) {
+      tree.SetRoot(weight_(0), root_hess_);
+    } else {
+      tree.SetRoot(weight_.HostView(), root_hess_);
+    }
+    evaluator_->ApplyTreeSplit(entries_.front(), &tree);
+    EXPECT_EQ(tree.NumTargets(), kTargets);
+    if constexpr (!kScalarTree) {
+      EXPECT_EQ(tree.GetMultiTargetTree()->NumSplitTargets(), kSplitTargets);
+    }
+    // Projected leaves are finalized by the updater using full gradients.
+    if constexpr (kSplitTargets == kTargets) {
+      tree.FinalizeLeaves(param_.learning_rate);
+    }
+    auto view = [&] {
+      if constexpr (kScalarTree) {
+        return ScalarTreeView{&tree};
+      } else {
+        return tree.HostMtView();
+      }
+    }();
+    // Check that the resulting tree is consistent with the generated split entry.
+    auto const &split = entries_.front().split;
+    ASSERT_EQ(view.Size(), 3);
+    EXPECT_EQ(view.SplitIndex(0), split.SplitIndex());
+    EXPECT_EQ(view.DefaultLeft(0), split.DefaultLeft());
+    EXPECT_EQ(view.SplitType(0),
+              split.is_cat ? FeatureType::kCategorical : FeatureType::kNumerical);
+    EXPECT_EQ(view.NodeCats(0).size(), split.cat_bits.size());
+    for (auto child : {view.LeftChild(0), view.RightChild(0)}) {
+      auto const &sum = child == view.LeftChild(0) ? split.left_sum : split.right_sum;
+      double hess = 0.0;
+      for (bst_target_t t = 0; t < kSplitTargets; ++t) {
+        auto stats = sum.at(t);
+        hess += stats.GetHess();
+        if constexpr (kSplitTargets == kTargets) {
+          auto weight = [&] {
+            if constexpr (kScalarTree) {
+              return view.LeafValue(child);
+            } else {
+              return view.LeafValue(child)(t);
+            }
+          }();
+          EXPECT_NEAR(weight, CalcWeight(param_, stats) * param_.learning_rate, kRtEps);
+        }
+      }
+      EXPECT_FLOAT_EQ(view.SumHess(child), hess);
+    }
+  }
+};
+
+using HistEvaluatorCases =
+    ::testing::Types<EvaluatorTestCase<1>,
+                     EvaluatorTestCase<1, 2>,  // one projected gradient, two outputs
+                     EvaluatorTestCase<2>>;
+TYPED_TEST_SUITE(TestHistEvaluator, HistEvaluatorCases);
+
+TYPED_TEST(TestHistEvaluator, Numeric) {
+  for (auto threads : {1, 4}) {
+    this->ctx_.nthread = threads;
+    this->ft_ = {FeatureType::kNumerical, FeatureType::kNumerical};
+    this->cuts_ = MakeCutsForTest({0.5, 1.0, 2.0, 3.0}, {0, 2, 4}, DeviceOrd::CPU());
+    auto const &split = this->Evaluate({{{-0.5, 0.5}, {2.0, 0.5}, {0.5, 0.5}, {1.0, 0.5}}});
+    EXPECT_FLOAT_EQ(split.loss_chg, 6.25f * this->kSplitTargets);
+    EXPECT_EQ(split.SplitIndex(), 0);
+    EXPECT_EQ(split.split_value, 0.5f);
+    this->CheckApply();
+
+    this->ft_.resize(1);
+    this->cuts_ = MakeCutsForTest({0.0, 1.0, 2.0}, {0, 3}, DeviceOrd::CPU());
+    for (auto missing : {-3.0, 3.0}) {
+      auto const &split = this->Evaluate({{{-2.0, 1.0}, {0.0, 1.0}, {2.0, 1.0}}}, {{missing, 1.0}});
+      EXPECT_FLOAT_EQ(split.loss_chg, 12.25f * this->kSplitTargets);
+      EXPECT_EQ(split.DefaultLeft(), missing < 0.0);
+      EXPECT_FALSE(split.is_cat);
+      EXPECT_EQ(split.split_value, missing < 0.0 ? 0.0f : 1.0f);
+      for (bst_target_t t = 0; t < this->kSplitTargets; ++t) {
+        EXPECT_EQ(split.left_sum.at(t), GradientPairPrecise(missing < 0.0 ? -5.0 : -2.0, 2.0));
+        EXPECT_EQ(split.right_sum.at(t), GradientPairPrecise(missing < 0.0 ? 2.0 : 5.0, 2.0));
+      }
+    }
+  }
 }
-}  // anonymous namespace
 
-TEST(HistEvaluator, Categorical) {
-  auto with_onehot = CompareOneHotAndPartition(true);
-  auto with_part = CompareOneHotAndPartition(false);
+TYPED_TEST(TestHistEvaluator, NumericEmptyBins) {
+  this->ft_ = {FeatureType::kNumerical};
+  this->cuts_ = MakeCutsForTest({0.0, 1.0, 2.0, 3.0, 4.0}, {0, 5}, DeviceOrd::CPU());
+  for (auto missing : {-3.0, 3.0}) {
+    auto const &split = this->Evaluate(
+        {{{0.0, 0.0}, {-2.0, 1.0}, {0.0, 0.0}, {2.0, 1.0}, {0.0, 0.0}}}, {{missing, 1.0}});
+    EXPECT_FLOAT_EQ(split.loss_chg, 13.5f * this->kSplitTargets);
+    EXPECT_EQ(split.DefaultLeft(), missing < 0.0);
+    EXPECT_EQ(split.split_value, missing < 0.0 ? 2.0f : 1.0f);
+    this->CheckApply();
+  }
 
-  ASSERT_EQ(with_onehot.split.loss_chg, with_part.split.loss_chg);
+  // Leading and trailing empty bins must not move a split isolating missing values.
+  this->cuts_ = MakeCutsForTest({0.0, 1.0, 2.0, 3.0}, {0, 4}, DeviceOrd::CPU());
+  for (bool leading_empty : {true, false}) {
+    std::vector<GradientPairPrecise> bins{{0.0, 0.0}, {-1.0, 1.0}, {0.0, 0.0}, {-1.0, 1.0}};
+    if (!leading_empty) {
+      std::reverse(bins.begin(), bins.end());
+    }
+    auto const &split = this->Evaluate({bins}, {{4.0, 1.0}});
+    EXPECT_NEAR(split.loss_chg, (50.0f / 3.0f) * this->kSplitTargets, kRtEps);
+    EXPECT_FALSE(split.DefaultLeft());
+    EXPECT_EQ(split.split_value, leading_empty ? 3.0f : 2.0f);
+    this->CheckApply();
+  }
 }
 
-TEST_F(TestCategoricalSplitWithMissing, HistEvaluator) {
-  Context ctx;
-  BoundedHistCollection hist;
-  HistMakerTrainParam hist_param;
-  hist.Reset(cuts_.TotalBins(), hist_param.MaxCachedHistNodes(ctx.Device()));
-  hist.AllocateHistograms({0});
-  auto node_hist = hist[0];
-  ASSERT_EQ(node_hist.size(), feature_histogram_.size());
-  std::copy(feature_histogram_.cbegin(), feature_histogram_.cend(), node_hist.begin());
+TYPED_TEST(TestHistEvaluator, OneHot) {
+  for (auto missing : {-3.0, 3.0}) {
+    auto const &split = this->Evaluate({{{1.0, 1.0}, {-2.0, 1.0}, {1.0, 1.0}}}, {{missing, 1.0}},
+                                       {{"max_cat_to_onehot", "4"}});
+    // Isolate category 1, grouping the missing gradient with the same sign.
+    EXPECT_FLOAT_EQ(split.loss_chg, (missing < 0.0 ? 12.25f : 10.083333f) * this->kSplitTargets);
+    EXPECT_EQ(split.DefaultLeft(), missing > 0.0);
+    this->CheckCategories({false, true, false});
+  }
+  auto const &split = this->Evaluate(
+      {{{1.0, 0.5}, {-0.5, 0.5}, {0.5, 0.5}}, {{0.5, 0.5}, {1.0, 0.5}, {-0.5, 0.5}}}, {},
+      {{"max_cat_to_onehot", "4"},
+       {"reg_alpha", "0.1"},
+       {"reg_lambda", "1"},
+       {"max_delta_step", "0.25"}});
+  EXPECT_NEAR(split.loss_chg, this->kSplitTargets == 1 ? 0.3875f : 0.45f, kRtEps);
+  EXPECT_EQ(split.split_value, 1.0f);
+  this->CheckCategories({false, true, false});
+  this->CheckApply();
 
-  auto sampler = std::make_shared<common::ColumnSampler>(1u);
-  MetaInfo info;
-  info.num_col_ = 1;
-  info.feature_types = {FeatureType::kCategorical};
+  // For two categories, one-hot and partition scans find the same split gain.
+  this->cuts_ = MakeCutsForTest({0.0, 1.0}, {0, 2}, DeviceOrd::CPU());
+  auto onehot = this->Evaluate({{{2.0, 1.0}, {1.0, 1.0}}}, {}, {{"max_cat_to_onehot", "4"}});
+  auto const &partition = this->Evaluate({{{2.0, 1.0}, {1.0, 1.0}}});
+  EXPECT_EQ(onehot.loss_chg, partition.loss_chg);
+}
 
-  auto evaluator = HistEvaluator{&ctx, &param_, info, sampler};
-  evaluator.InitRoot(GradStats{parent_sum_});
-  std::vector<CPUExpandEntry> entries(1);
-  RegTree tree;
-  evaluator.EvaluateSplits(hist, cuts_, info.feature_types.ConstHostSpan(), tree, &entries);
-  auto const &split = entries.front().split;
+TYPED_TEST(TestHistEvaluator, PartitionMissing) {
+  this->cuts_ = MakeCutsForTest({0.0, 1.0, 2.0, 3.0}, {0, 4}, DeviceOrd::CPU());
+  auto const &split =
+      this->Evaluate({{{0.5, 0.5}, {0.5, 0.5}, {1.0, 1.0}, {1.0, 1.0}}}, {{-2.0, 3.0}});
+  EXPECT_NEAR(split.loss_chg, 2.97619f * this->kSplitTargets, kRtEps * this->kSplitTargets);
+  EXPECT_FALSE(split.DefaultLeft());
+  EXPECT_TRUE(std::isnan(split.split_value));
+  this->CheckCategories({true, false, false, false});
+  for (bst_target_t t = 0; t < this->kSplitTargets; ++t) {
+    EXPECT_EQ(split.left_sum.at(t), GradientPairPrecise(2.5, 2.5));
+    EXPECT_EQ(split.right_sum.at(t), GradientPairPrecise(-1.5, 3.5));
+  }
+  this->CheckApply();
 
-  this->CheckResult(split.loss_chg, split.SplitIndex(), split.split_value, split.is_cat,
-                    split.DefaultLeft(),
-                    GradientPairPrecise{split.left_sum.GetGrad(), split.left_sum.GetHess()},
-                    GradientPairPrecise{split.right_sum.GetGrad(), split.right_sum.GetHess()});
+  // Only the second target benefits from this partition, with missing values on the right.
+  this->cuts_ = MakeCutsForTest({0.0, 1.0, 2.0}, {0, 3}, DeviceOrd::CPU());
+  auto const &mixed = this->Evaluate(
+      {{{-3.0, 1.0}, {-3.0, 1.0}, {-3.0, 1.0}}, {{-3.0, 1.0}, {-3.0, 1.0}, {-2.0, 1.0}}},
+      {{-3.0, 1.0}, {-2.0, 1.0}});
+  EXPECT_FLOAT_EQ(mixed.loss_chg, this->kSplitTargets - 1);
+  if constexpr (TestFixture::kSplitTargets > 1) {
+    EXPECT_FALSE(mixed.DefaultLeft());
+    this->CheckCategories({false, false, true});
+    EXPECT_EQ(mixed.right_sum.at(0), GradientPairPrecise(-6.0, 2.0));
+    EXPECT_EQ(mixed.right_sum.at(1), GradientPairPrecise(-4.0, 2.0));
+    this->CheckApply();
+  }
+}
+
+TYPED_TEST(TestHistEvaluator, PartitionParentWeight) {
+  // Shift all category gradients to give the parent a positive, zero, or negative weight.
+  for (auto offset : {-2.0, 0.0, 2.0}) {
+    auto const &split =
+        this->Evaluate({{{1.0 + offset, 1.0}, {-2.0 + offset, 1.0}, {1.0 + offset, 1.0}}});
+    if (offset == 0.0 && this->kSplitTargets > 1) {
+      // With multiple targets the zero projection still preserves bin order.
+      EXPECT_FLOAT_EQ(split.loss_chg, 1.5f * this->kSplitTargets);
+      this->CheckCategories({true, false, false});
+    } else {
+      // Isolate category 1; the child orientation can differ.
+      EXPECT_FLOAT_EQ(split.loss_chg, 6.0f * this->kSplitTargets);
+      common::KCatBitField bits{split.cat_bits};
+      EXPECT_EQ(bits.Check(0), bits.Check(2));
+      EXPECT_NE(bits.Check(0), bits.Check(1));
+    }
+  }
+}
+
+TYPED_TEST(TestHistEvaluator, PartitionUnregularizedOrder) {
+  // -G/H sorts the categories as (1, 2, 0). Sorting by -G/(H + lambda) gives (2, 1, 0) and
+  // misses isolating category 1: 2^2/(3+2) + 5^2/(2+2) - 7^2/(5+2) = 0.05.
+  auto const &split =
+      this->Evaluate({{{-4.0, 1.0}, {-2.0, 3.0}, {-1.0, 1.0}}}, {}, {{"reg_lambda", "2"}});
+  EXPECT_NEAR(split.loss_chg, 0.05f * this->kSplitTargets, kRtEps);
+  this->CheckCategories({false, true, false});
 }
 }  // namespace xgboost::tree

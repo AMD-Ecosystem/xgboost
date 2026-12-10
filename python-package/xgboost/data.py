@@ -19,10 +19,12 @@ from typing import (
     TypeAlias,
     TypeGuard,
     Union,
+    cast,
 )
 
 import numpy as np
 
+from ._c_api import _LIB, _check_call, c_str, make_jcargs
 from ._data_utils import (
     AifType,
     Categories,
@@ -68,27 +70,22 @@ from .compat import (
     _is_polars,
     _is_polars_lazyframe,
     _is_polars_series,
+    import_cudf,
     import_pandas,
     import_polars,
     import_pyarrow,
+    import_scipy_sparse,
     is_pyarrow_available,
     lazy_isinstance,
-)
-from .core import (
-    _LIB,
-    DataIter,
-    DataSplitMode,
-    DMatrix,
-    _check_call,
-    _ProxyDMatrix,
-    c_str,
-    make_jcargs,
 )
 
 if TYPE_CHECKING:
     import pyarrow as pa
     from pandas import DataFrame as PdDataFrame
     from pandas import Series as PdSeries
+    from pandas.arrays import SparseArray as PdSparseArray
+
+    from .core import DMatrix, _ProxyDMatrix
 
 
 DispatchedDataBackendReturnType: TypeAlias = Tuple[
@@ -116,21 +113,9 @@ def _check_data_shape(data: DataType) -> None:
 
 def is_scipy_csr(data: DataType) -> bool:
     """Predicate for scipy CSR input."""
-    is_array = False
-    is_matrix = False
-    try:
-        from scipy.sparse import csr_array
-
-        is_array = isinstance(data, csr_array)
-    except ImportError:
-        pass
-    try:
-        from scipy.sparse import csr_matrix
-
-        is_matrix = isinstance(data, csr_matrix)
-    except ImportError:
-        pass
-    return is_array or is_matrix
+    if ss := import_scipy_sparse(required=False):
+        return isinstance(data, (ss.csr_array, ss.csr_matrix))
+    return False
 
 
 def transform_scipy_sparse(data: DataType, is_csr: bool) -> DataType:
@@ -138,7 +123,7 @@ def transform_scipy_sparse(data: DataType, is_csr: bool) -> DataType:
     be either csr or csc matrix.
 
     """
-    from scipy.sparse import csc_matrix, csr_matrix
+    ss = import_scipy_sparse(required=True)
 
     if len(data.indices) != len(data.data):
         raise ValueError(f"length mismatch: {len(data.indices)} vs {len(data.data)}")
@@ -152,9 +137,9 @@ def transform_scipy_sparse(data: DataType, is_csr: bool) -> DataType:
         or values is not data.data
     ):
         if is_csr:
-            data = csr_matrix((values, indices, indptr), shape=data.shape)
+            data = ss.csr_matrix((values, indices, indptr), shape=data.shape)
         else:
-            data = csc_matrix((values, indices, indptr), shape=data.shape)
+            data = ss.csc_matrix((values, indices, indptr), shape=data.shape)
     return data
 
 
@@ -165,7 +150,6 @@ def _from_scipy_csr(
     nthread: int,
     feature_names: Optional[FeatureNames],
     feature_types: Optional[FeatureTypes],
-    data_split_mode: DataSplitMode = DataSplitMode.ROW,
 ) -> DispatchedDataBackendReturnType:
     """Initialize data from a CSR matrix."""
 
@@ -180,7 +164,6 @@ def _from_scipy_csr(
             make_jcargs(
                 missing=float(missing),
                 nthread=int(nthread),
-                data_split_mode=int(data_split_mode),
             ),
             ctypes.byref(handle),
         )
@@ -190,21 +173,9 @@ def _from_scipy_csr(
 
 def is_scipy_csc(data: DataType) -> bool:
     """Predicate for scipy CSC input."""
-    is_array = False
-    is_matrix = False
-    try:
-        from scipy.sparse import csc_array
-
-        is_array = isinstance(data, csc_array)
-    except ImportError:
-        pass
-    try:
-        from scipy.sparse import csc_matrix
-
-        is_matrix = isinstance(data, csc_matrix)
-    except ImportError:
-        pass
-    return is_array or is_matrix
+    if ss := import_scipy_sparse(required=False):
+        return isinstance(data, (ss.csc_array, ss.csc_matrix))
+    return False
 
 
 def _from_scipy_csc(
@@ -214,11 +185,10 @@ def _from_scipy_csc(
     nthread: int,
     feature_names: Optional[FeatureNames],
     feature_types: Optional[FeatureTypes],
-    data_split_mode: DataSplitMode = DataSplitMode.ROW,
 ) -> DispatchedDataBackendReturnType:
     """Initialize data from a CSC matrix."""
     handle = ctypes.c_void_p()
-    transform_scipy_sparse(data, False)
+    data = transform_scipy_sparse(data, False)
     _check_call(
         _LIB.XGDMatrixCreateFromCSC(
             array_interface(data.indptr),
@@ -228,7 +198,6 @@ def _from_scipy_csc(
             make_jcargs(
                 missing=float(missing),
                 nthread=int(nthread),
-                data_split_mode=int(data_split_mode),
             ),
             ctypes.byref(handle),
         )
@@ -238,21 +207,9 @@ def _from_scipy_csc(
 
 def is_scipy_coo(data: DataType) -> bool:
     """Predicate for scipy COO input."""
-    is_array = False
-    is_matrix = False
-    try:
-        from scipy.sparse import coo_array
-
-        is_array = isinstance(data, coo_array)
-    except ImportError:
-        pass
-    try:
-        from scipy.sparse import coo_matrix
-
-        is_matrix = isinstance(data, coo_matrix)
-    except ImportError:
-        pass
-    return is_array or is_matrix
+    if ss := import_scipy_sparse(required=False):
+        return isinstance(data, (ss.coo_array, ss.coo_matrix))
+    return False
 
 
 def _is_np_array_like(data: DataType) -> TypeGuard[np.ndarray]:
@@ -279,7 +236,6 @@ def _from_numpy_array(
     nthread: int,
     feature_names: Optional[FeatureNames],
     feature_types: Optional[FeatureTypes],
-    data_split_mode: DataSplitMode = DataSplitMode.ROW,
 ) -> DispatchedDataBackendReturnType:
     """Initialize data from a 2-D numpy matrix."""
     _check_data_shape(data)
@@ -291,7 +247,6 @@ def _from_numpy_array(
             make_jcargs(
                 missing=float(missing),
                 nthread=int(nthread),
-                data_split_mode=int(data_split_mode),
             ),
             ctypes.byref(handle),
         )
@@ -388,7 +343,7 @@ def pandas_feature_info(
         if isinstance(data.columns, pd.MultiIndex):
             feature_names = [" ".join([str(x) for x in i]) for i in data.columns]
         else:
-            feature_names = list(data.columns.map(str))
+            feature_names = [str(col) for col in data.columns]
 
     # handle feature types and dtype validation
     new_feature_types = []
@@ -457,7 +412,7 @@ def _lazy_load_pd_is_cat() -> Callable[[PandasDType], bool]:
                 return isinstance(dtype, CategoricalDtype)
 
             return pd_is_cat_210
-    from pandas.api.types import is_categorical_dtype  # type: ignore
+    from pandas.api.types import is_categorical_dtype  # type: ignore[attr-defined]
 
     return is_categorical_dtype
 
@@ -482,7 +437,7 @@ def _lazy_load_pd_is_sparse() -> Callable[[PandasDType], bool]:
 
             return pd_is_sparse_210
 
-    from pandas.api.types import is_sparse  # type: ignore
+    from pandas.api.types import is_sparse  # type: ignore[attr-defined]
 
     return is_sparse
 
@@ -495,7 +450,7 @@ def is_pd_sparse_dtype(dtype: PandasDType) -> bool:
 
 
 def pandas_pa_type(ser: Any) -> np.ndarray:
-    """Handle pandas pyarrow extention."""
+    """Handle pandas pyarrow extension."""
     pd = import_pandas()
 
     if TYPE_CHECKING:
@@ -506,7 +461,7 @@ def pandas_pa_type(ser: Any) -> np.ndarray:
     # No copy, callstack:
     # pandas.core.internals.managers.SingleBlockManager.array_values()
     # pandas.core.internals.blocks.EABackedBlock.values
-    d_array: pd.arrays.ArrowExtensionArray = ser.array  # type: ignore
+    d_array: pd.arrays.ArrowExtensionArray = ser.array  # type: ignore[name-defined]
     # no copy in __arrow_array__
     # ArrowExtensionArray._data is a chunked array
     aa: "pa.ChunkedArray" = d_array.__arrow_array__()
@@ -547,7 +502,7 @@ def pandas_transform_data(
     np_dtypes = _lazy_has_npdtypes()
 
     def cat_codes(ser: "PdSeries") -> DfCatAccessor:
-        return ser.cat
+        return cast(DfCatAccessor, ser.cat)
 
     def nu_type(ser: "PdSeries") -> np.ndarray:
         # Avoid conversion when possible
@@ -567,13 +522,16 @@ def pandas_transform_data(
             ser.dtype,
             (
                 # pylint: disable=no-member
-                np.dtypes.Float32DType,  # type: ignore
+                np.dtypes.Float32DType,  # type: ignore[attr-defined]
                 # pylint: disable=no-member
-                np.dtypes.Float64DType,  # type: ignore
+                np.dtypes.Float64DType,  # type: ignore[attr-defined]
             ),
         )
 
-        if npdtypes or dtype in {np.float32, np.float64}:
+        if npdtypes or dtype in {np.dtype(np.float32), np.dtype(np.float64)}:
+            array = ser.to_numpy()
+        elif isinstance(dtype, np.dtype) and dtype.kind in "iu":
+            # Integers are read natively, as for numpy input, so no float32 copy.
             array = ser.to_numpy()
         else:
             # Specifying the dtype can significantly slow down the conversion (about
@@ -581,25 +539,24 @@ def pandas_transform_data(
             array = ser.to_numpy(dtype=np.float32, na_value=np.nan)
         return _ensure_np_dtype(array, array.dtype)[0]
 
-    for col, dtype in zip(data.columns, data.dtypes):
+    for dtype, (_, ser) in zip(data.dtypes, data.items()):
         if is_pa_ext_categorical_dtype(dtype):
             raise ValueError(
                 "pyarrow dictionary type is not supported. Use pandas category instead."
             )
         if is_pd_cat_dtype(dtype):
-            result.append(cat_codes(data[col]))
+            result.append(cat_codes(ser))
         elif is_pa_ext_dtype(dtype):
-            result.append(pandas_pa_type(data[col]))
+            result.append(pandas_pa_type(ser))
         elif is_nullable_dtype(dtype):
-            result.append(nu_type(data[col]))
+            result.append(nu_type(ser))
         elif is_pd_sparse_dtype(dtype):
-            arr = data[col].values
-            arr = arr.to_dense()
+            arr = cast("PdSparseArray", ser.values).to_dense()
             if _is_np_array_like(arr):
                 arr, _ = _ensure_np_dtype(arr, arr.dtype)
             result.append(arr)
         else:
-            result.append(oth_type(data[col]))
+            result.append(oth_type(ser))
 
     # FIXME(jiamingy): Investigate the possibility of using dataframe protocol or arrow
     # IPC format for pandas so that we can apply the data transformation inside XGBoost
@@ -650,7 +607,7 @@ class PandasTransformed(TransformedDf):
             n_samples = self.columns[0].codes.shape[0]
         else:
             # Anything else, TypeGuard is ignored by mypy 1.15.0 for some reason
-            n_samples = self.columns[0].shape[0]  # type: ignore
+            n_samples = self.columns[0].shape[0]  # type: ignore[union-attr]
         return n_samples, len(self.columns)
 
 
@@ -663,6 +620,11 @@ def _transform_pandas_df(
 ) -> Tuple[PandasTransformed, Optional[FeatureNames], Optional[FeatureTypes]]:
     if meta and len(data.columns) > 1 and meta not in _matrix_meta:
         raise ValueError(f"DataFrame for {meta} cannot have multiple columns")
+    if data.columns.has_duplicates:
+        duplicates = data.columns[data.columns.duplicated()].unique().tolist()
+        raise ValueError(
+            f"Duplicate column names are not supported. Duplicates found: {duplicates}"
+        )
 
     feature_types, ref_categories = get_ref_categories(feature_types)
     feature_names, feature_types = pandas_feature_info(
@@ -701,7 +663,6 @@ def _from_pandas_df(
     nthread: int,
     feature_names: Optional[FeatureNames],
     feature_types: Optional[Union[FeatureTypes, Categories]],
-    data_split_mode: DataSplitMode = DataSplitMode.ROW,
 ) -> DispatchedDataBackendReturnType:
     df, feature_names, feature_types = _transform_pandas_df(
         data, enable_categorical, feature_names, feature_types
@@ -711,9 +672,7 @@ def _from_pandas_df(
     _check_call(
         _LIB.XGDMatrixCreateFromColumnar(
             df.array_interface(),
-            make_jcargs(
-                nthread=nthread, missing=missing, data_split_mode=data_split_mode
-            ),
+            make_jcargs(nthread=nthread, missing=missing),
             ctypes.byref(handle),
         )
     )
@@ -728,11 +687,13 @@ def _meta_from_pandas_series(
         data = data.values.to_dense().astype(np.float32)
     elif is_pa_ext_dtype(data.dtype):
         data = pandas_pa_type(data)
+    elif isinstance(data.dtype, np.dtype) and data.dtype.kind in "fiu":
+        data = data.to_numpy()
     else:
         data = data.to_numpy(np.float32, na_value=np.nan)
 
     if is_pd_sparse_dtype(getattr(data, "dtype", data)):
-        data = data.to_dense()  # type: ignore
+        data = data.to_dense()  # type: ignore[union-attr]
     assert len(data.shape) == 1 or data.shape[1] == 0 or data.shape[1] == 1
     _meta_from_numpy(data, name, dtype, handle)
 
@@ -829,8 +790,7 @@ def _transform_arrow_table(
         feature_types = t_types
 
     columns = []
-    for cname in feature_names:
-        col0 = data.column(cname)
+    for col0 in data.columns:
         col: Union["pa.NumericArray", "pa.DictionaryArray"] = col0.combine_chunks()
         if isinstance(col, pa.BooleanArray):
             col = col.cast(pa.int8())  # bit-compressed array, not supported.
@@ -851,7 +811,6 @@ def _from_arrow_table(  # pylint: disable=too-many-positional-arguments
     n_threads: int,
     feature_names: Optional[FeatureNames],
     feature_types: Optional[Union[FeatureTypes, Categories]],
-    data_split_mode: DataSplitMode = DataSplitMode.ROW,
 ) -> DispatchedDataBackendReturnType:
     df_t, feature_names, feature_types = _transform_arrow_table(
         data, enable_categorical, feature_names, feature_types
@@ -860,9 +819,7 @@ def _from_arrow_table(  # pylint: disable=too-many-positional-arguments
     _check_call(
         _LIB.XGDMatrixCreateFromColumnar(
             df_t.array_interface(),
-            make_jcargs(
-                nthread=n_threads, missing=missing, data_split_mode=data_split_mode
-            ),
+            make_jcargs(nthread=n_threads, missing=missing),
             ctypes.byref(handle),
         )
     )
@@ -900,6 +857,23 @@ def _arrow_feature_info(data: DataType) -> Tuple[List[str], List]:
     table: "pa.Table" = data
     names = table.column_names
 
+    def is_valid(name: str) -> bool:
+        col_type = table.column(name).type
+        if isinstance(col_type, pa.DictionaryType):
+            return pa.types.is_string(col_type.value_type) or pa.types.is_large_string(
+                col_type.value_type
+            )
+        return col_type in _arrow_dtype()
+
+    bad_fields = [
+        f"{name}: {table.column(name).type}" for name in names if not is_valid(name)
+    ]
+    if bad_fields:
+        raise ValueError(
+            "DataFrame.dtypes for data must be int, float, bool or category."
+            " Invalid columns:" + ", ".join(bad_fields)
+        )
+
     def map_type(name: str) -> str:
         col = table.column(name)
         if isinstance(col.type, pa.DictionaryType):
@@ -926,6 +900,18 @@ def _check_pyarrow_for_polars() -> None:
         raise ImportError("`pyarrow` is required for polars.")
 
 
+def _reject_polars_categorical(data: DataType) -> None:
+    pl = import_polars()
+
+    for name, dtype in zip(data.columns, data.dtypes):
+        if isinstance(dtype, pl.Categorical):
+            raise ValueError(
+                "XGBoost does not support `polars.Categorical` because its "
+                "encoding can be sparse. Use `polars.Enum` instead. "
+                f"Invalid column: {name}",
+            )
+
+
 def _transform_polars_df(
     data: DataType,
     enable_categorical: bool,
@@ -943,6 +929,7 @@ def _transform_polars_df(
         df = data
 
     _check_pyarrow_for_polars()
+    _reject_polars_categorical(df)
     table = df.to_arrow()
     return _transform_arrow_table(
         table, enable_categorical, feature_names, feature_types
@@ -956,7 +943,6 @@ def _from_polars_df(  # pylint: disable=too-many-positional-arguments
     n_threads: int,
     feature_names: Optional[FeatureNames],
     feature_types: Optional[Union[FeatureTypes, Categories]],
-    data_split_mode: DataSplitMode = DataSplitMode.ROW,
 ) -> DispatchedDataBackendReturnType:
     df_t, feature_names, feature_types = _transform_polars_df(
         data, enable_categorical, feature_names, feature_types
@@ -965,9 +951,7 @@ def _from_polars_df(  # pylint: disable=too-many-positional-arguments
     _check_call(
         _LIB.XGDMatrixCreateFromColumnar(
             df_t.array_interface(),
-            make_jcargs(
-                nthread=n_threads, missing=missing, data_split_mode=data_split_mode
-            ),
+            make_jcargs(nthread=n_threads, missing=missing),
             ctypes.byref(handle),
         )
     )
@@ -976,26 +960,24 @@ def _from_polars_df(  # pylint: disable=too-many-positional-arguments
 
 @functools.cache
 def _lazy_load_cudf_is_cat() -> Callable[[Any], bool]:
+    cudf = import_cudf()
     try:
-        from cudf import CategoricalDtype
+        CategoricalDtype = cudf.CategoricalDtype
 
         def is_categorical_dtype(dtype: Any) -> bool:
             return isinstance(dtype, CategoricalDtype)
 
-    except ImportError:
+    except AttributeError:
         try:
-            from cudf.api.types import is_categorical_dtype  # type: ignore
+            from cudf.api.types import (  # type: ignore[no-redef]
+                is_categorical_dtype,
+            )
         except ImportError:
-            from cudf.utils.dtypes import is_categorical_dtype  # type: ignore
+            from cudf.utils.dtypes import (  # type: ignore[no-redef]
+                is_categorical_dtype,
+            )
 
     return is_categorical_dtype
-
-
-@functools.cache
-def _lazy_load_cudf_is_bool() -> Callable[[Any], bool]:
-    from cudf.api.types import is_bool_dtype
-
-    return is_bool_dtype
 
 
 class CudfTransformed(TransformedDf):
@@ -1039,7 +1021,7 @@ class CudfTransformed(TransformedDf):
         if _is_df_cat(self.columns[0]):
             n_samples = self.columns[0].codes.shape[0]
         else:
-            n_samples = self.columns[0].shape[0]  # type: ignore
+            n_samples = self.columns[0].shape[0]  # type: ignore[union-attr]
         return n_samples, len(self.columns)
 
 
@@ -1053,7 +1035,8 @@ def _transform_cudf_df(
     Optional[FeatureNames],
     Optional[FeatureTypes],
 ]:
-    is_bool_dtype = _lazy_load_cudf_is_bool()
+    cudf = import_cudf()
+    is_bool_dtype = cudf.api.types.is_bool_dtype
 
     is_categorical_dtype = _lazy_load_cudf_is_cat()
     # Work around https://github.com/dmlc/xgboost/issues/10181
@@ -1099,7 +1082,7 @@ def _transform_cudf_df(
         # unlike pandas, cuDF uses NA for missing data.
         if is_categorical_dtype(data.dtype) and enable_categorical:
             result.append(data.cat)
-        elif enable_categorical:
+        elif is_categorical_dtype(data.dtype) and not enable_categorical:
             raise ValueError(_ENABLE_CAT_ERR)
         else:
             result.append(data)
@@ -1221,12 +1204,11 @@ def _from_uri(
     missing: Optional[FloatCompatible],
     feature_names: Optional[FeatureNames],
     feature_types: Optional[FeatureTypes],
-    data_split_mode: DataSplitMode = DataSplitMode.ROW,
 ) -> DispatchedDataBackendReturnType:
     _warn_unused_missing(data, missing)
     handle = ctypes.c_void_p()
     data = os.fspath(os.path.expanduser(data))
-    config = make_jcargs(uri=str(data), data_split_mode=int(data_split_mode))
+    config = make_jcargs(uri=str(data))
     _check_call(_LIB.XGDMatrixCreateFromURI(config, ctypes.byref(handle)))
     return handle, feature_names, feature_types
 
@@ -1242,7 +1224,6 @@ def _from_list(
     n_threads: int,
     feature_names: Optional[FeatureNames],
     feature_types: Optional[FeatureTypes],
-    data_split_mode: DataSplitMode = DataSplitMode.ROW,
 ) -> DispatchedDataBackendReturnType:
     array = np.array(data)
     _check_data_shape(data)
@@ -1252,7 +1233,6 @@ def _from_list(
         nthread=n_threads,
         feature_names=feature_names,
         feature_types=feature_types,
-        data_split_mode=data_split_mode,
     )
 
 
@@ -1267,7 +1247,6 @@ def _from_tuple(
     n_threads: int,
     feature_names: Optional[FeatureNames],
     feature_types: Optional[FeatureTypes],
-    data_split_mode: DataSplitMode = DataSplitMode.ROW,
 ) -> DispatchedDataBackendReturnType:
     return _from_list(
         data=data,
@@ -1275,12 +1254,7 @@ def _from_tuple(
         n_threads=n_threads,
         feature_names=feature_names,
         feature_types=feature_types,
-        data_split_mode=data_split_mode,
     )
-
-
-def _is_iter(data: DataType) -> TypeGuard[DataIter]:
-    return isinstance(data, DataIter)
 
 
 def _has_array_protocol(data: DataType) -> bool:
@@ -1292,13 +1266,12 @@ def _convert_unknown_data(data: DataType) -> DataType:
         f"Unknown data type: {type(data)}, trying to convert it to csr_matrix",
         UserWarning,
     )
-    try:
-        import scipy.sparse
-    except ImportError:
+    ss = import_scipy_sparse(required=False)
+    if ss is None:
         return None
 
     try:
-        data = scipy.sparse.csr_matrix(data)
+        data = ss.csr_matrix(data)
     except Exception:  # pylint: disable=broad-except
         return None
 
@@ -1313,7 +1286,6 @@ def dispatch_data_backend(
     feature_names: Optional[FeatureNames],
     feature_types: Optional[Union[FeatureTypes, Categories]],
     enable_categorical: bool = False,
-    data_split_mode: DataSplitMode = DataSplitMode.ROW,
 ) -> DispatchedDataBackendReturnType:
     """Dispatch data for DMatrix."""
 
@@ -1340,7 +1312,6 @@ def dispatch_data_backend(
             nthread=threads,
             feature_names=feature_names,
             feature_types=feature_types,
-            data_split_mode=data_split_mode,
         )
     if is_scipy_csc(data):
         assert check_cats(feature_types)
@@ -1350,7 +1321,6 @@ def dispatch_data_backend(
             nthread=threads,
             feature_names=feature_names,
             feature_types=feature_types,
-            data_split_mode=data_split_mode,
         )
     if is_scipy_coo(data):
         assert check_cats(feature_types)
@@ -1360,7 +1330,6 @@ def dispatch_data_backend(
             nthread=threads,
             feature_names=feature_names,
             feature_types=feature_types,
-            data_split_mode=data_split_mode,
         )
     if _is_np_array_like(data):
         assert check_cats(feature_types)
@@ -1370,11 +1339,10 @@ def dispatch_data_backend(
             nthread=threads,
             feature_names=feature_names,
             feature_types=feature_types,
-            data_split_mode=data_split_mode,
         )
     if _is_uri(data):
         assert check_cats(feature_types)
-        return _from_uri(data, missing, feature_names, feature_types, data_split_mode)
+        return _from_uri(data, missing, feature_names, feature_types)
     if _is_list(data):
         assert check_cats(feature_types)
         return _from_list(
@@ -1383,7 +1351,6 @@ def dispatch_data_backend(
             n_threads=threads,
             feature_names=feature_names,
             feature_types=feature_types,
-            data_split_mode=data_split_mode,
         )
     if _is_tuple(data):
         assert check_cats(feature_types)
@@ -1393,7 +1360,6 @@ def dispatch_data_backend(
             n_threads=threads,
             feature_names=feature_names,
             feature_types=feature_types,
-            data_split_mode=data_split_mode,
         )
     if _is_polars_series(data):
         pl = import_polars()
@@ -1407,7 +1373,6 @@ def dispatch_data_backend(
             n_threads=threads,
             feature_names=feature_names,
             feature_types=feature_types,
-            data_split_mode=data_split_mode,
         )
     if _is_arrow(data):
         return _from_arrow_table(
@@ -1417,7 +1382,6 @@ def dispatch_data_backend(
             n_threads=threads,
             feature_names=feature_names,
             feature_types=feature_types,
-            data_split_mode=data_split_mode,
         )
     if _is_cudf_pandas(data):
         data = data._fsproxy_fast  # pylint: disable=protected-access
@@ -1433,7 +1397,6 @@ def dispatch_data_backend(
             nthread=threads,
             feature_names=feature_names,
             feature_types=feature_types,
-            data_split_mode=data_split_mode,
         )
     if _is_cudf_df(data) or _is_cudf_ser(data):
         return _from_cudf_df(
@@ -1514,9 +1477,6 @@ def _meta_from_numpy(
     handle: ctypes.c_void_p,
 ) -> None:
     data, dtype = _ensure_np_dtype(data, dtype)
-    interface = data.__array_interface__
-    if interface.get("mask", None) is not None:
-        raise ValueError("Masked array is not supported.")
     interface_str = array_interface(data)
     _check_call(_LIB.XGDMatrixSetInfoFromInterface(handle, c_str(field), interface_str))
 
@@ -1556,7 +1516,7 @@ def _meta_from_cupy_array(data: DataType, field: str, handle: ctypes.c_void_p) -
 
 
 def dispatch_meta_backend(
-    matrix: DMatrix, data: DataType, name: str, dtype: Optional[NumpyDType] = None
+    matrix: "DMatrix", data: DataType, name: str, dtype: Optional[NumpyDType] = None
 ) -> None:
     """Dispatch for meta info."""
     handle = matrix.handle
@@ -1617,33 +1577,6 @@ def dispatch_meta_backend(
         _meta_from_numpy(array, name, dtype, handle)
         return
     raise TypeError("Unsupported type for " + name, str(type(data)))
-
-
-class SingleBatchInternalIter(DataIter):  # pylint: disable=R0902
-    """An iterator for single batch data to help creating device DMatrix.
-    Transforming input directly to histogram with normal single batch data API
-    can not access weight for sketching.  So this iterator acts as a staging
-    area for meta info.
-
-    """
-
-    def __init__(self, **kwargs: Any) -> None:
-        self.kwargs = kwargs
-        self.it = 0
-
-        # This does not necessarily increase memory usage as the data transformation
-        # might use memory.
-        super().__init__(release_data=False)
-
-    def next(self, input_data: Callable) -> bool:
-        if self.it == 1:
-            return False
-        self.it += 1
-        input_data(**self.kwargs)
-        return True
-
-    def reset(self) -> None:
-        self.it = 0
 
 
 def _proxy_transform(
@@ -1714,7 +1647,7 @@ def is_on_cuda(data: Any) -> bool:
 
 
 def dispatch_proxy_set_data(
-    proxy: _ProxyDMatrix,
+    proxy: "_ProxyDMatrix",
     data: DataType,
 ) -> None:
     """Dispatch for QuantileDMatrix."""

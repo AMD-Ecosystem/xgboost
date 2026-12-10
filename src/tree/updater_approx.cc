@@ -1,5 +1,5 @@
 /**
- * Copyright 2021-2025, XGBoost contributors
+ * Copyright 2021-2026, XGBoost contributors
  *
  * \brief Implementation for the approx tree method.
  */
@@ -19,7 +19,7 @@
 #include "common_row_partitioner.h"          // for CommonRowPartitioner
 #include "dmlc/registry.h"                   // for DMLC_REGISTRY_FILE_TAG
 #include "driver.h"                          // for Driver
-#include "hist/evaluate_splits.h"            // for HistEvaluator, UpdatePredictionCacheImpl
+#include "hist/evaluate_splits.h"            // for HistEvaluator
 #include "hist/expand_entry.h"               // for CPUExpandEntry
 #include "hist/hist_param.h"                 // for HistMakerTrainParam
 #include "hist/histogram.h"                  // for MultiHistogramBuilder
@@ -69,7 +69,7 @@ class GlobalApproxBuilder {
   common::Monitor *monitor_;
   size_t n_batches_{0};
   // Cache for histogram cuts.
-  common::HistogramCuts feature_values_;
+  common::HistogramCuts feature_values_{0};
 
  public:
   void InitData(DMatrix *p_fmat, RegTree const *p_tree, common::Span<float> hess) {
@@ -87,14 +87,12 @@ class GlobalApproxBuilder {
       } else {
         CHECK_EQ(n_total_bins, page.cut.TotalBins());
       }
-      partitioner_.emplace_back(this->ctx_, page.Size(), page.base_rowid,
-                                p_fmat->Info().IsColumnSplit());
+      partitioner_.emplace_back(this->ctx_, page.Size(), page.base_rowid);
       n_batches_++;
     }
 
     histogram_builder_.Reset(ctx_, n_total_bins, p_tree->NumTargets(), BatchSpec(*param_, hess),
-                             collective::IsDistributed(), p_fmat->Info().IsColumnSplit(),
-                             hist_param_);
+                             collective::IsDistributed(), hist_param_);
     monitor_->Stop(__func__);
   }
 
@@ -108,8 +106,8 @@ class GlobalApproxBuilder {
     for (auto const &g : gpair) {
       root_sum.Add(g);
     }
-    auto rc = collective::GlobalSum(ctx_, p_fmat->Info(),
-                                    linalg::MakeVec(reinterpret_cast<double *>(&root_sum), 2));
+    auto rc =
+        collective::GlobalSum(ctx_, linalg::MakeVec(reinterpret_cast<double *>(&root_sum), 2));
     collective::SafeColl(rc);
 
     std::vector<CPUExpandEntry> nodes{best};
@@ -118,27 +116,14 @@ class GlobalApproxBuilder {
                                            best, BatchSpec(*param_, hess));
 
     auto weight = evaluator_.InitRoot(root_sum);
-    p_tree->Stat(RegTree::kRoot).sum_hess = root_sum.GetHess();
-    p_tree->Stat(RegTree::kRoot).base_weight = weight;
-    (*p_tree)[RegTree::kRoot].SetLeaf(param_->learning_rate * weight);
+    p_tree->SetRoot(weight, root_sum.GetHess());
 
     auto const &histograms = histogram_builder_.Histogram(0);
     auto ft = p_fmat->Info().feature_types.ConstHostSpan();
-    evaluator_.EvaluateSplits(histograms, feature_values_, ft, *p_tree, &nodes);
+    evaluator_.EvaluateSplits(histograms, feature_values_, ft, &nodes);
     monitor_->Stop(__func__);
 
     return nodes.front();
-  }
-
-  void UpdatePredictionCache(DMatrix const *p_fmat, common::Span<bst_node_t const> node_position,
-                             linalg::MatrixView<float> out_preds) const {
-    monitor_->Start(__func__);
-    // Caching prediction seems redundant for approx tree method, as sketching takes up
-    // majority of training time.
-    CHECK_EQ(out_preds.Size(), p_fmat->Info().num_row_);
-    CHECK_EQ(node_position.size(), p_fmat->Info().num_row_);
-    UpdatePredictionCacheImpl(ctx_, p_last_tree_, node_position, out_preds);
-    monitor_->Stop(__func__);
   }
 
   void BuildHistogram(DMatrix *p_fmat, RegTree *p_tree,
@@ -177,6 +162,7 @@ class GlobalApproxBuilder {
 
   void UpdateTree(DMatrix *p_fmat, std::vector<GradientPair> const &gpair, common::Span<float> hess,
                   RegTree *p_tree, HostDeviceVector<bst_node_t> *p_out_position) {
+    CHECK(!p_tree->IsMultiTarget()) << "approx" << MTNotImplemented();
     p_last_tree_ = p_tree;
     this->InitData(p_fmat, p_tree, hess);
 
@@ -203,7 +189,8 @@ class GlobalApproxBuilder {
       for (auto const &candidate : expand_set) {
         evaluator_.ApplyTreeSplit(candidate, p_tree);
         applied.push_back(candidate);
-        if (driver.IsChildValid(candidate)) {
+        if (driver.IsChildValid(candidate, candidate.split.left_sum[0].GetHess(),
+                                candidate.split.right_sum[0].GetHess())) {
           valid_candidates.emplace_back(candidate);
         }
       }
@@ -231,7 +218,7 @@ class GlobalApproxBuilder {
         auto const &histograms = histogram_builder_.Histogram(0);
         auto ft = p_fmat->Info().feature_types.ConstHostSpan();
         monitor_->Start("EvaluateSplits");
-        evaluator_.EvaluateSplits(histograms, feature_values_, ft, *p_tree, &best_splits);
+        evaluator_.EvaluateSplits(histograms, feature_values_, ft, &best_splits);
         monitor_->Stop("EvaluateSplits");
       }
       driver.Push(best_splits.begin(), best_splits.end());
@@ -240,6 +227,7 @@ class GlobalApproxBuilder {
 
     auto &h_position = p_out_position->HostVector();
     this->LeafPartition(tree, hess, &h_position);
+    p_tree->FinalizeLeaves(param_->learning_rate);
   }
 };
 
@@ -259,11 +247,13 @@ class GlobalApproxUpdater : public TreeUpdater {
 
  public:
   explicit GlobalApproxUpdater(Context const *ctx, ObjInfo const *task)
-      : TreeUpdater(ctx), task_{task} {
+      : TreeUpdater(ctx), column_sampler_{std::make_shared<common::ColumnSampler>()}, task_{task} {
     monitor_.Init(__func__);
   }
 
-  void Configure(Args const &args) override { hist_param_.UpdateAllowUnknown(args); }
+  std::set<std::string> Configure(Args const &args) override {
+    return UpdateAndGetUsedParameters(&hist_param_, args);
+  }
   void LoadConfig(Json const &in) override {
     auto const &config = get<Object const>(in);
     FromJson(config.at("hist_train_param"), &hist_param_);
@@ -288,12 +278,9 @@ class GlobalApproxUpdater : public TreeUpdater {
               common::Span<HostDeviceVector<bst_node_t>> out_position,
               const std::vector<RegTree *> &trees) override {
     CHECK(hist_param_.GetInitialised());
-    if (!column_sampler_) {
-      column_sampler_ = common::MakeColumnSampler(ctx_);
-    }
     pimpl_ = std::make_unique<GlobalApproxBuilder>(param, &hist_param_, m->Info(), ctx_,
                                                    column_sampler_, task_, &monitor_);
-    auto gpair = in_gpair->FullGradOnly();
+    auto gpair = in_gpair->Grad();
 
     linalg::Matrix<GradientPair> h_gpair;
     // Obtain the hessian values for weighted sketching
@@ -312,21 +299,6 @@ class GlobalApproxUpdater : public TreeUpdater {
       ++t_idx;
     }
   }
-
-  bool UpdatePredictionCache(DMatrix const *p_fmat,
-                             common::Span<HostDeviceVector<bst_node_t>> out_position,
-                             linalg::MatrixView<float> out_preds) override {
-    if (p_fmat != cached_ || !pimpl_) {
-      return false;
-    }
-    if (out_position.size() > 1) {
-      return false;
-    }
-    this->pimpl_->UpdatePredictionCache(p_fmat, out_position.front().ConstHostSpan(), out_preds);
-    return true;
-  }
-
-  [[nodiscard]] bool HasNodePosition() const override { return true; }
 };
 
 DMLC_REGISTRY_FILE_TAG(grow_histmaker);

@@ -1,5 +1,5 @@
 /**
- * Copyright 2023-2024, XGBoost Contributors
+ * Copyright 2023-2026, XGBoost Contributors
  */
 #if defined(XGBOOST_USE_NCCL)
 #include <algorithm>  // for sort
@@ -7,66 +7,34 @@
 #include <cstdint>    // for uint64_t, int8_t
 #include <cstring>    // for memcpy
 #include <memory>     // for shared_ptr
-#include <sstream>    // for stringstream
 #include <vector>     // for vector
 
-#include "../common/cuda_context.cuh"    // for CUDAContext
-#include "../common/cuda_rt_utils.h"     // for SetDevice
-#include "../common/device_helpers.cuh"
-#if defined(XGBOOST_USE_HIP)
-#include "../common/cuda_stream.h"       // for curt::DefaultStream (StreamRef for NCCLChannel)
-#endif
-#include "../common/type.h"              // for EraseType
-#include "comm.cuh"                      // for NCCLComm
-#include "comm.h"                        // for Comm
-#include "nccl_stub.h"                   // for NcclStub
-#include "xgboost/collective/result.h"   // for Result
-#include "xgboost/span.h"                // for Span
+#include "../common/cuda_rt_utils.h"    // for SetDevice, GetUuid, PrintUuid
+#include "../common/type.h"             // for EraseType
+#include "comm.cuh"                     // for NCCLComm
+#include "comm.h"                       // for Comm
+#include "nccl_stub.h"                  // for NcclStub
+#include "xgboost/collective/result.h"  // for Result
+#include "xgboost/span.h"               // for Span
 
 namespace xgboost::collective {
 namespace {
-Result GetUniqueId(Comm const& comm, std::shared_ptr<NcclStub> stub, std::shared_ptr<Coll> coll,
-                   ncclUniqueId* pid) {
+Result GetUniqueId(Context const* ctx, Comm const& comm, std::shared_ptr<NcclStub> stub,
+                   std::shared_ptr<Coll> coll, ncclUniqueId* pid) {
   static const int kRootRank = 0;
   ncclUniqueId id;
   if (comm.Rank() == kRootRank) {
     auto rc = stub->GetUniqueId(&id);
     SafeColl(rc);
   }
-  auto rc = coll->Broadcast(
-      comm, common::Span{reinterpret_cast<std::int8_t*>(&id), sizeof(ncclUniqueId)}, kRootRank);
+  auto rc = coll->Broadcast(ctx, comm,
+                            common::Span{reinterpret_cast<std::int8_t*>(&id), sizeof(ncclUniqueId)},
+                            kRootRank);
   if (!rc.OK()) {
     return rc;
   }
   *pid = id;
   return Success();
-}
-
-inline constexpr std::size_t kUuidLength =
-#if defined(XGBOOST_USE_CUDA)
-  sizeof(std::declval<cudaDeviceProp>().uuid) / sizeof(std::uint64_t);
-#elif defined(XGBOOST_USE_HIP)
-  sizeof(hipUUID) / sizeof(uint64_t);
-#endif
-
-void GetCudaUUID(xgboost::common::Span<std::uint64_t, kUuidLength> const& uuid, DeviceOrd device) {
-#if defined(XGBOOST_USE_CUDA)
-  cudaDeviceProp prob{};
-  dh::safe_cuda(cudaGetDeviceProperties(&prob, device.ordinal));
-  std::memcpy(uuid.data(), static_cast<void *>(&(prob.uuid)), sizeof(prob.uuid));
-#elif defined(XGBOOST_USE_HIP)
-  hipUUID id;
-  hipDeviceGetUuid(&id, device.ordinal);
-  std::memcpy(uuid.data(), static_cast<void *>(&id), sizeof(id));
-#endif
-}
-
-std::string PrintUUID(xgboost::common::Span<std::uint64_t, kUuidLength> const& uuid) {
-  std::stringstream ss;
-  for (auto v : uuid) {
-    ss << std::hex << v;
-  }
-  return ss.str();
 }
 }  // namespace
 
@@ -78,7 +46,7 @@ NCCLComm::NCCLComm(Context const* ctx, Comm const& root, std::shared_ptr<Coll> p
                    StringView nccl_path)
     : Comm{root.TrackerInfo().host, root.TrackerInfo().port, root.Timeout(), root.Retry(),
            root.TaskID()},
-      stream_{ctx->CUDACtx()->Stream()} {
+      stream_{ctx->Ordinal()} {
   this->world_ = root.World();
   this->rank_ = root.Rank();
   this->domain_ = root.Domain();
@@ -89,18 +57,18 @@ NCCLComm::NCCLComm(Context const* ctx, Comm const& root, std::shared_ptr<Coll> p
   curt::SetDevice(ctx->Ordinal());
   stub_ = std::make_shared<NcclStub>(nccl_path);
 
-  std::vector<std::uint64_t> uuids(root.World() * kUuidLength, 0);
-  auto s_uuid = xgboost::common::Span<std::uint64_t>{uuids.data(), uuids.size()};
-  auto s_this_uuid = s_uuid.subspan(root.Rank() * kUuidLength, kUuidLength);
-  GetCudaUUID(s_this_uuid, ctx->Device());
+  std::vector<unsigned char> uuids(root.World() * curt::kUuidLength, 0);
+  auto s_uuid = common::Span{uuids.data(), uuids.size()};
+  auto s_this_uuid = s_uuid.subspan(root.Rank() * curt::kUuidLength, curt::kUuidLength);
+  curt::GetUuid(s_this_uuid, ctx->Ordinal());
 
-  auto rc = pimpl->Allgather(root, common::EraseType(s_uuid));
+  auto rc = pimpl->Allgather(ctx, root, common::EraseType(s_uuid));
   SafeColl(rc);
 
-  std::vector<xgboost::common::Span<std::uint64_t, kUuidLength>> converted(root.World());
+  std::vector<common::Span<unsigned char>> converted(root.World());
   std::size_t j = 0;
-  for (size_t i = 0; i < uuids.size(); i += kUuidLength) {
-    converted[j] = s_uuid.subspan(i, kUuidLength);
+  for (size_t i = 0; i < uuids.size(); i += curt::kUuidLength) {
+    converted[j] = s_uuid.subspan(i, curt::kUuidLength);
     j++;
   }
 
@@ -110,10 +78,10 @@ NCCLComm::NCCLComm(Context const* ctx, Comm const& root, std::shared_ptr<Coll> p
 
   CHECK_EQ(n_uniques, root.World())
       << "Multiple processes within communication group running on same CUDA "
-      << "device is not supported. " << PrintUUID(s_this_uuid) << "\n";
+      << "device is not supported. " << curt::PrintUuid(s_this_uuid) << "\n";
 
   rc = std::move(rc) << [&] {
-    return GetUniqueId(root, this->stub_, pimpl, &nccl_unique_id_);
+    return GetUniqueId(ctx, root, this->stub_, pimpl, &nccl_unique_id_);
   } << [&] {
     ncclConfig_t config = NCCL_CONFIG_INITIALIZER;
     config.blocking = 0;
@@ -125,17 +93,19 @@ NCCLComm::NCCLComm(Context const* ctx, Comm const& root, std::shared_ptr<Coll> p
   SafeColl(rc);
 
   for (std::int32_t r = 0; r < root.World(); ++r) {
+    // Keep point-to-point channel launches on the communicator stream so helper-local staging
+    // work and the NCCL send/recv edges share one ordering domain.
     this->channels_.emplace_back(
-        std::make_shared<NCCLChannel>(root, r, nccl_comm_, stub_,
-#if defined(XGBOOST_USE_HIP)
-                                      curt::DefaultStream()));
-#else
-                                      dh::DefaultStream()));
-#endif
+        std::make_shared<NCCLChannel>(root, r, nccl_comm_, stub_, stream_.View()));
   }
 }
 
 NCCLComm::~NCCLComm() {
+  // Drain pending NCCL kernels before `stream_` is destroyed.
+  (void)stream_.Sync();
+  // Release channels while `stream_` is still alive.
+  this->channels_.clear();
+
   if (nccl_comm_) {
     auto rc = Success() << [this] {
       return this->stub_->CommFinalize(this->nccl_comm_);

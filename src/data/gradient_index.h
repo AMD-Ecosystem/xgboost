@@ -1,5 +1,5 @@
 /**
- * Copyright 2017-2025, XGBoost Contributors
+ * Copyright 2017-2026, XGBoost Contributors
  * \brief Data type for fast histogram aggregation.
  */
 #ifndef XGBOOST_DATA_GRADIENT_INDEX_H_
@@ -31,8 +31,8 @@ class AlignedFileWriteStream;
 }  // namespace common
 
 float GetFvalueImpl(std::vector<std::uint32_t> const& ptrs, std::vector<float> const& values,
-                    std::vector<float> const& mins, bst_idx_t ridx, bst_feature_t fidx,
-                    bst_idx_t base_rowid, std::unique_ptr<common::ColumnMatrix> const& columns_);
+                    bst_idx_t ridx, bst_feature_t fidx, bst_idx_t base_rowid,
+                    std::unique_ptr<common::ColumnMatrix> const& columns_);
 
 /**
  * @brief preprocessed global index matrix, in CSR format.
@@ -72,29 +72,30 @@ class GHistIndexMatrix {
     auto const& ptrs = cut.Ptrs();
     auto const& values = cut.Values();
     std::atomic<bool> valid{true};
-    common::ParallelFor(batch_size, batch_threads, [&](size_t i) {
-      auto line = batch.GetLine(i);
-      size_t ibegin = row_ptr[rbegin + i];  // index of first entry for current block
-      size_t k = 0;
-      auto tid = omp_get_thread_num();
-      for (size_t j = 0; j < line.Size(); ++j) {
-        data::COOTuple elem = line.GetElement(j);
-        if (is_valid(elem)) {
-          if (XGBOOST_EXPECT((std::isinf(elem.value)), false)) {
-            valid = false;
+    common::ParallelFor(
+        batch_size, batch_threads, common::WithWorker([&](size_t i, common::Worker worker) {
+          auto line = batch.GetLine(i);
+          size_t ibegin = row_ptr[rbegin + i];  // index of first entry for current block
+          size_t k = 0;
+          auto tid = worker.Id();
+          for (size_t j = 0; j < line.Size(); ++j) {
+            data::COOTuple elem = line.GetElement(j);
+            if (is_valid(elem)) {
+              if (XGBOOST_EXPECT((std::isinf(elem.value)), false)) {
+                valid = false;
+              }
+              bst_bin_t bin_idx{-1};
+              if (common::IsCat(ft, elem.column_idx)) {
+                bin_idx = cut.SearchCatBin(elem.value, elem.column_idx, ptrs, values);
+              } else {
+                bin_idx = cut.SearchBin(elem.value, elem.column_idx, ptrs, values);
+              }
+              index_data[ibegin + k] = get_offset(bin_idx, j);
+              ++hit_count_tloc_[tid * nbins + bin_idx];
+              ++k;
+            }
           }
-          bst_bin_t bin_idx{-1};
-          if (common::IsCat(ft, elem.column_idx)) {
-            bin_idx = cut.SearchCatBin(elem.value, elem.column_idx, ptrs, values);
-          } else {
-            bin_idx = cut.SearchBin(elem.value, elem.column_idx, ptrs, values);
-          }
-          index_data[ibegin + k] = get_offset(bin_idx, j);
-          ++hit_count_tloc_[tid * nbins + bin_idx];
-          ++k;
-        }
-      }
-    });
+        }));
 
     CHECK(valid) << error::InfInData();
   }
@@ -154,7 +155,7 @@ class GHistIndexMatrix {
   /** @brief hit count of each index, used for constructing the ColumnMatrix */
   common::RefResourceView<std::size_t> hit_count;
   /** @brief The corresponding cuts */
-  common::HistogramCuts cut;
+  common::HistogramCuts cut{0};
   /** @brief max_bin for each feature. */
   bst_bin_t max_numeric_bins_per_feat;
   /** @brief base row index for current page (used by external memory) */
@@ -267,8 +268,8 @@ class GHistIndexMatrix {
 
   [[nodiscard]] float GetFvalue(size_t ridx, size_t fidx, bool is_cat) const;
   [[nodiscard]] float GetFvalue(std::vector<std::uint32_t> const& ptrs,
-                                std::vector<float> const& values, std::vector<float> const& mins,
-                                bst_idx_t ridx, bst_feature_t fidx, bool is_cat) const {
+                                std::vector<float> const& values, bst_idx_t ridx,
+                                bst_feature_t fidx, bool is_cat) const {
     if (is_cat) {
       auto gidx = GetGindex(ridx, fidx);
       if (gidx == -1) {
@@ -279,9 +280,9 @@ class GHistIndexMatrix {
     if (this->IsDense()) {
       auto begin = RowIdx(ridx);
       auto bin_idx = this->index[begin + fidx];
-      return common::HistogramCuts::NumericBinValue(ptrs, values, mins, fidx, bin_idx);
+      return common::HistogramCuts::NumericBinValue(ptrs, values, fidx, bin_idx);
     }
-    return GetFvalueImpl(ptrs, values, mins, ridx, fidx, this->base_rowid, this->columns_);
+    return GetFvalueImpl(ptrs, values, ridx, fidx, this->base_rowid, this->columns_);
   }
 
   [[nodiscard]] common::HistogramCuts& Cuts() { return cut; }

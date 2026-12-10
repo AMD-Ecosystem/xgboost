@@ -72,13 +72,9 @@ After obtaining the source code, one builds XGBoost by running CMake:
 The same command applies for both Unix-like systems and Windows. After running the
 build, one should see a shared object under the ``xgboost/lib`` directory.
 
-- Building on MacOS
+- Building on macOS
 
-  On MacOS, one needs to obtain ``libomp`` from `Homebrew <https://brew.sh/>`_ first:
-
-  .. code-block:: bash
-
-    brew install libomp
+  XGBoost uses the built-in thread pool for parallel execution instead of OpenMP: ``-DUSE_OPENMP=OFF -DUSE_THREADPOOL=ON``.
 
 - Visual Studio
 
@@ -94,8 +90,7 @@ build, one should see a shared object under the ``xgboost/lib`` directory.
 Building with GPU support
 =========================
 
-XGBoost can be built with GPU support for both Linux and Windows using CMake. See
-`Building R package with GPU support`_ for special instructions for R.
+XGBoost can be built with GPU support for both Linux and Windows using CMake.
 
 An up-to-date version of the CUDA toolkit is required.
 
@@ -139,34 +134,14 @@ architectures can be found `in this page <https://developer.nvidia.com/cuda-gpus
   building XGBoost with NCCL as a shared library, while ``USE_DLOPEN_NCCL`` enables
   XGBoost to load NCCL at runtime using ``dlopen``.
 
-Federated Learning
-==================
-
-The federated learning plugin requires ``grpc`` and ``protobuf``. To install grpc, refer
-to the `installation guide from the gRPC website
-<https://grpc.io/docs/languages/cpp/quickstart/>`_. Alternatively, one can use the
-``libgrpc`` and the ``protobuf`` package from conda forge if conda is available. After
-obtaining the required dependencies, enable the flag: ``-DPLUGIN_FEDERATED=ON`` when
-running CMake. Please note that only Linux is supported for the federated plugin.
-
-
-.. code-block:: bash
-
-  cmake -B build -S . -DPLUGIN_FEDERATED=ON -GNinja
-  cd build && ninja
-
-
 .. _build_python:
 
 ***********************************
 Building Python Package from Source
 ***********************************
 
-The Python package is located at ``python-package/``.
-
-Building Python Package with Default Toolchains
-===============================================
-There are several ways to build and install the package from source:
+The Python package is located at ``python-package/``. There are several ways to build and
+install the package from source:
 
 1. Build C++ core with CMake first
 
@@ -190,26 +165,30 @@ There are several ways to build and install the package from source:
   .. code-block:: console
 
     $ cd python-package/
-    $ pip install -v . # Builds the shared object automatically.
+    $ pip install -v .
 
-  which will compile XGBoost's native (C++) code using default CMake flags.  To enable
-  additional compilation options, pass corresponding ``--config-settings``:
+  which will invoke CMake underneath to build the shared library
+  (``libxgboost.so`` on Linux). To customize the CMake options,
+  add the command-line argument
+  ``--config-settings cmake.define.[CMAKE_OPTION]=[OPTION_VALUE]``.
+  (Pip 22.1+ is required.)
+
+  For example:
 
   .. code-block:: console
 
-    $ pip install -v . --config-settings use_cuda=True --config-settings use_nccl=True
+    $ pip install -v . \
+        --config-settings cmake.define.USE_CUDA=ON \
+        --config-settings cmake.define.USE_NCCL=ON
 
-  Use Pip 22.1 or later to use ``--config-settings`` option.
+  Common CMake options (see :ref:`build_shared_lib` for the full list):
 
-  Here are the available options for ``--config-settings``:
-
-  .. literalinclude:: ../python-package/packager/build_config.py
-    :language: python
-    :start-at: @dataclasses.dataclass
-    :end-before: def _set_config_setting(
-
-  ``use_system_libxgboost`` is a special option. See Item 4 below for
-  detailed description.
+  - ``USE_CUDA`` — build with CUDA / GPU acceleration
+  - ``USE_NCCL`` — build with NCCL for distributed GPU training
+  - ``USE_DLOPEN_NCCL`` — load NCCL dynamically at runtime
+  - ``HIDE_CXX_SYMBOLS`` — hide all C++ symbols in the shared library
+  - ``USE_OPENMP`` — build with OpenMP (enabled by default on other platforms and unsupported on macOS)
+  - ``USE_THREADPOOL`` — use the built-in thread pool for parallel execution (defaults to ON on macOS and OFF elsewhere). The two options are mutually exclusive.
 
   .. note:: Verbose flag recommended
 
@@ -236,7 +215,7 @@ There are several ways to build and install the package from source:
     cd ../python-package
     pip install -e .
 
-4. Reuse the ``libxgboost.so`` on system path.
+4. Reuse ``libxgboost.so`` from the system prefix.
 
   This option is useful for package managers that wish to separately package
   ``libxgboost.so`` and the XGBoost Python package. For example, Conda
@@ -252,12 +231,14 @@ There are several ways to build and install the package from source:
     libpath = pathlib.Path(sys.base_prefix).joinpath("lib", "libxgboost.so")
     assert libpath.exists()
 
-  Then pass ``use_system_libxgboost=True`` option to ``pip install``:
+  Then disable CMake with scikit-build-core's ``wheel.cmake`` setting. This packages the
+  Python sources without building or bundling a shared library; scikit-build-core targets
+  ``purelib`` by default in this mode.
 
   .. code-block:: bash
 
     cd python-package
-    pip install . --config-settings use_system_libxgboost=True
+    pip install . --config-settings wheel.cmake=false
 
 
 .. note::
@@ -271,14 +252,15 @@ Building R Package From Source
 ******************************
 
 By default, the package installed by running ``install.packages`` is built from source
-using the package from `CRAN <https://cran.r-project.org/>`__.  Here we list some other
-options for installing development version.
+using the package from the `R-universe <https://dmlc.r-universe.dev/xgboost>`__ or `CRAN
+<https://cran.r-project.org/>`__.  Here we list some other options for installing the
+development version.
 
-Installing the development version (Linux / Mac OSX)
-====================================================
+Installing the development version
+==================================
 
-Make sure you have installed git and a recent C++ compiler supporting C++11 (See above
-sections for requirements of building C++ core).
+Make sure you have installed git, CMake, and a recent C++ compiler supporting C++17 (see
+the earlier sections for requirements of building the C++ core).
 
 Due to the use of git-submodules, ``remotes::install_github()`` cannot be used to
 install the latest version of R package. Thus, one has to run git to check out the code
@@ -290,52 +272,34 @@ simplest way to install the R package after obtaining the source code is:
   cd R-package
   R CMD INSTALL .
 
-Use the environment variable ``MAKEFLAGS=-j$(nproc)`` if you want to speedup the build. As
-an alternative, the package can also be loaded through ``devtools::load_all()`` from the
-same subfolder ``R-package`` in the repository's root, and by extension, can be installed
-through RStudio's build panel if one adds that folder ``R-package`` as an R package
-project in the RStudio IDE.
+The R package uses the built-in thread pool whenever OpenMP is disabled.
+
+Use the environment variable ``CMAKE_BUILD_PARALLEL_LEVEL=$(nproc)`` if you want to speed
+up the build. As an alternative, the package can also be loaded through
+``devtools::load_all()`` from the same subfolder ``R-package`` in the repository's root,
+and by extension, can be installed through RStudio's build panel if one adds that folder
+``R-package`` as an R package project in the RStudio IDE.
 
 .. code-block:: R
 
   library(devtools)
   devtools::load_all(path = "/path/to/xgboost/R-package")
 
-On Linux, if you want to use the CMake build for greater flexibility around compile flags,
-the earlier snippet can be replaced by:
+
+Building R package with GPU support (Linux)
+===========================================
+
+The requirements are similar as in :ref:`build_gpu_support`, so make sure to read it
+first. On Linux, starting from the XGBoost directory, enable CUDA for the package build
+and let ``R CMD INSTALL`` drive the complete installation:
 
 .. code-block:: bash
 
-  cmake -B build -S . -DR_LIB=ON -GNinja
-  cd build && ninja install
+  XGBOOST_USE_CUDA=ON CMAKE_BUILD_PARALLEL_LEVEL=$(nproc) R CMD INSTALL R-package
 
-.. warning::
-
-   MSVC is not supported for the R package as it has difficulty handling R C
-   headers. CMake build is not supported either.
-
-Note in this case that ``cmake`` will not take configurations from your regular
-``Makevars`` file (if you have such a file under ``~/.R/Makevars``) - instead, custom
-configurations such as compilers to use and flags need to be set through CMake variables
-like ``-DCMAKE_CXX_COMPILER``.
-
-
-.. _r_gpu_support:
-
-Building R package with GPU support
-===================================
-
-The procedure and requirements are similar as in :ref:`build_gpu_support`, so make sure to read it first.
-
-On Linux, starting from the XGBoost directory type:
-
-.. code-block:: bash
-
-  cmake -B build -S . -DUSE_CUDA=ON -DR_LIB=ON
-  cmake --build build --target install -j$(nproc)
-
-When default target is used, an R package shared library would be built in the ``build`` area.
-The ``install`` target, in addition, assembles the package files with this shared library under ``build/R-package`` and runs ``R CMD INSTALL``.
+This source build requires the CUDA toolkit. Release binaries are built from the assembled
+source package with ``R CMD INSTALL --build`` so that installing the resulting package
+does not require the toolkit. Windows is not supported.
 
 *********************
 Building JVM Packages
@@ -391,29 +355,11 @@ If you want to use XGBoost4J-Spark, replace ``xgboost4j`` with ``xgboost4j-spark
 Additional System-dependent Features
 ====================================
 
-- OpenMP on MacOS: See :ref:`running_cmake_and_build` for installing ``openmp``. The flag
-  -``mvn -Duse.openmp=OFF`` can be used to disable OpenMP support.
-- GPU support can be enabled by passing an additional flag to maven ``mvn -Duse.cuda=ON
-  install``. See :ref:`build_gpu_support` for more info. In addition, ``-Dplugin.rmm=ON``
-  can enable the optional RMM support.
+- macOS builds use the built-in thread pool. On other platforms, pass ``-Duse.openmp=OFF`` to Maven to disable OpenMP.
+- GPU support can be enabled by passing an additional flag to maven ``mvn -Duse.cuda=ON install``. See :ref:`build_gpu_support` for more info.
 
 **************************
 Building the Documentation
 **************************
 
-XGBoost uses `Sphinx <https://www.sphinx-doc.org/en/stable/>`_ for documentation.  To
-build it locally, you need a installed XGBoost with all its dependencies along with:
-
-* System dependencies
-
-  - git
-  - graphviz
-
-* Python dependencies
-
-  Checkout the ``requirements.txt`` file under ``doc/``
-
-Under ``xgboost/doc`` directory, run ``make <format>`` with ``<format>`` replaced by the
-format you want.  For a list of supported formats, run ``make help`` under the same
-directory. This builds a partial document for Python but not other language bindings. To
-build the full document, see :doc:`/contrib/docs`.
+See :doc:`/contrib/docs`.

@@ -1,5 +1,5 @@
 /**
- * Copyright 2014-2025, XGBoost Contributors
+ * Copyright 2014-2026, XGBoost Contributors
  */
 #include "xgboost/c_api.h"
 
@@ -17,13 +17,11 @@
 
 #include "../common/api_entry.h"         // for XGBAPIThreadLocalEntry
 #include "../common/charconv.h"          // for from_chars, to_chars, NumericLimits, from_ch...
-#if defined(XGBOOST_USE_CUDA) || defined(XGBOOST_USE_HIP)
 #include "../common/cuda_rt_utils.h"     // for MemoryPoolsSupported
-#endif
-#include "../common/error_msg.h"         // for NoFederated
+#include "../common/error_msg.h"         // for DeprecatedFunc
 #include "../common/hist_util.h"         // for HistogramCuts
 #include "../common/io.h"                // for FileExtension, LoadSequentialFile, MemoryBuf...
-#include "../common/threading_utils.h"   // for OmpGetNumThreads, ParallelFor
+#include "../common/threading_utils.h"   // for GetNumThreads, ParallelFor
 #include "../data/adapter.h"             // for ArrayAdapter, DenseAdapter
 #include "../data/batch_utils.h"         // for MatchingPageBytes, CachePageRatio
 #include "../data/cat_container.h"       // for CatContainer
@@ -47,13 +45,18 @@
 #include "xgboost/json.h"                // for Json, get, Integer, IsA, Boolean, String
 #include "xgboost/learner.h"             // for Learner, PredictionType
 #include "xgboost/logging.h"             // for LOG_FATAL, LogMessageFatal, CHECK, LogCheck_EQ
-#include "xgboost/predictor.h"           // for PredictionCacheEntry
 #include "xgboost/span.h"                // for Span
 #include "xgboost/string_view.h"         // for StringView, operator<<
 #include "xgboost/version_config.h"      // for XGBOOST_VER_MAJOR, XGBOOST_VER_MINOR, XGBOOS...
-#include "xgboost/windefs.h"             // for xgboost_IS_WIN
 
 using namespace xgboost;  // NOLINT(*);
+
+namespace {
+void ValidateCAPIDataSplitMode(std::int64_t data_split_mode) {
+  CHECK_EQ(data_split_mode, 0)
+      << "Column-wise data split has been removed. Please use row-wise data split instead.";
+}
+}  // namespace
 
 XGB_DLL void XGBoostVersion(int *major, int *minor, int *patch) {
   if (major) {
@@ -108,6 +111,12 @@ XGB_DLL int XGBuildInfo(char const **out) {
   info["USE_OPENMP"] = Boolean{false};
 #endif
 
+#if defined(XGBOOST_USE_THREADPOOL)
+  info["USE_THREADPOOL"] = Boolean{true};
+#else
+  info["USE_THREADPOOL"] = Boolean{false};
+#endif
+
 #if defined(__GNUC__) && !defined(__clang__)
   info["GCC_VERSION"] = std::vector<Json>{Json{Integer{__GNUC__}}, Json{Integer{__GNUC_MINOR__}},
                                           Json{Integer{__GNUC_PATCHLEVEL__}}};
@@ -127,12 +136,6 @@ XGB_DLL int XGBuildInfo(char const **out) {
   info["DEBUG"] = Boolean{true};
 #else
   info["DEBUG"] = Boolean{false};
-#endif
-
-#if defined(XGBOOST_USE_FEDERATED)
-  info["USE_FEDERATED"] = Boolean{true};
-#else
-  info["USE_FEDERATED"] = Boolean{false};
 #endif
 
 #if defined(XGBOOST_GIT_HASH)
@@ -161,15 +164,18 @@ XGB_DLL int XGBSetGlobalConfig(const char *json_str) {
 
   xgboost_CHECK_C_ARG_PTR(json_str);
   Json config{Json::Load(StringView{json_str})};
+  // Update a copy and commit it only after validation, so a rejected configuration
+  // leaves the global configuration unchanged.
+  auto new_config = *GlobalConfigThreadLocalStore::Get();
 
   // handle nthread, it's not a dmlc parameter.
   auto &obj = get<Object>(config);
   auto it = obj.find("nthread");
+  Integer::Int nthread{0};
   if (it != obj.cend()) {
-    auto nthread = OptionalArg<Integer>(config, "nthread", Integer::Int{0});
+    nthread = OptionalArg<Integer>(config, "nthread", Integer::Int{0});
     if (nthread > 0) {
-      omp_set_num_threads(nthread);
-      GlobalConfigThreadLocalStore::Get()->nthread = nthread;
+      new_config.nthread = nthread;
     }
     get<Object>(config).erase("nthread");
   }
@@ -200,7 +206,7 @@ XGB_DLL int XGBSetGlobalConfig(const char *json_str) {
         break;
     }
   }
-  auto unknown = FromJson(config, GlobalConfigThreadLocalStore::Get());
+  auto unknown = FromJson(config, &new_config);
   if (!unknown.empty()) {
     std::stringstream ss;
     ss << "Unknown global parameters: { ";
@@ -216,16 +222,23 @@ XGB_DLL int XGBSetGlobalConfig(const char *json_str) {
   }
 
   // Check configuration is valid.
-  bool use_async_pool = GlobalConfigThreadLocalStore::Get()->use_cuda_async_pool;
+  bool use_async_pool = new_config.use_cuda_async_pool;
+
 #if defined(XGBOOST_USE_RMM)
   CHECK(!use_async_pool) << "Cannot enable `use_cuda_async_pool` when compiled with RMM.";
-#endif  // defined(XGBOOST_USE_RMM)
-#if defined(xgboost_IS_WIN)
-  CHECK(!use_async_pool) << "Cannot enable `use_cuda_async_pool` on Windows.";
+  auto use_rmm = new_config.use_rmm;
+  if (use_rmm) {
+    LOG(WARNING) << error::DeprecatedFunc("RMM plugin", "3.5.0", "CUDA async pool.");
+  }
 #endif  // defined(XGBOOST_USE_RMM)
   if (use_async_pool && !curt::MemoryPoolsSupported(xgboost::curt::CurrentDevice())) {
     LOG(FATAL) << "CUDA async memory pool is not available for the current device.";
   }
+
+  if (nthread > 0) {
+    omp_set_num_threads(nthread);
+  }
+  *GlobalConfigThreadLocalStore::Get() = new_config;
 
   API_END();
 }
@@ -269,20 +282,6 @@ XGB_DLL int XGBGetGlobalConfig(const char **json_str) {
   API_END();
 }
 
-XGB_DLL int XGDMatrixCreateFromFile(const char *fname, int silent, DMatrixHandle *out) {
-  xgboost_CHECK_C_ARG_PTR(fname);
-  xgboost_CHECK_C_ARG_PTR(out);
-
-  LOG(WARNING) << error::DeprecatedFunc(__func__, "2.0.0", "XGDMatrixCreateFromURI");
-
-  Json config{Object()};
-  config["uri"] = std::string{fname};
-  config["silent"] = silent;
-  std::string config_str;
-  Json::Dump(config, &config_str);
-  return XGDMatrixCreateFromURI(config_str.c_str(), out);
-}
-
 XGB_DLL int XGDMatrixCreateFromURI(const char *config, DMatrixHandle *out) {
   API_BEGIN();
   xgboost_CHECK_C_ARG_PTR(config);
@@ -291,10 +290,10 @@ XGB_DLL int XGDMatrixCreateFromURI(const char *config, DMatrixHandle *out) {
   auto jconfig = Json::Load(StringView{config});
   std::string uri = RequiredArg<String>(jconfig, "uri", __func__);
   auto silent = static_cast<bool>(OptionalArg<Integer, int64_t>(jconfig, "silent", 1));
-  auto data_split_mode =
-      static_cast<DataSplitMode>(OptionalArg<Integer, int64_t>(jconfig, "data_split_mode", 0));
+  auto data_split_mode = OptionalArg<Integer, int64_t>(jconfig, "data_split_mode", 0);
 
-  *out = new std::shared_ptr<DMatrix>(DMatrix::Load(uri, silent, data_split_mode));
+  ValidateCAPIDataSplitMode(data_split_mode);
+  *out = new std::shared_ptr<DMatrix>(DMatrix::Load(uri, silent));
   API_END();
 }
 
@@ -372,6 +371,15 @@ std::shared_ptr<DMatrix> GetRefDMatrix(DataIterHandle ref) {
   }
   return _ref;
 }
+
+void WarnDeprecatedMaxQuantileBlocks(Json const &config) {
+  auto const &obj = get<Object const>(config);
+  auto it = obj.find("max_quantile_blocks");
+  if (it != obj.cend() && !IsA<Null>(it->second)) {
+    LOG(WARNING) << "`max_quantile_blocks` is deprecated and has no effect. "
+                    "The parameter will be removed in a future release.";
+  }
+}
 }  // namespace
 
 XGB_DLL int XGQuantileDMatrixCreateFromCallback(DataIterHandle iter, DMatrixHandle proxy,
@@ -383,18 +391,17 @@ XGB_DLL int XGQuantileDMatrixCreateFromCallback(DataIterHandle iter, DMatrixHand
 
   xgboost_CHECK_C_ARG_PTR(config);
   auto jconfig = Json::Load(StringView{config});
+  WarnDeprecatedMaxQuantileBlocks(jconfig);
   auto missing = GetMissing(jconfig);
   auto n_threads = OptionalArg<Integer, int64_t>(jconfig, "nthread", 0);
   auto max_bin = OptionalArg<Integer, int64_t>(jconfig, "max_bin", 256);
-  auto max_quantile_blocks = OptionalArg<Integer, std::int64_t>(
-      jconfig, "max_quantile_blocks", std::numeric_limits<std::int64_t>::max());
 
   xgboost_CHECK_C_ARG_PTR(next);
   xgboost_CHECK_C_ARG_PTR(reset);
   xgboost_CHECK_C_ARG_PTR(out);
 
-  *out = new std::shared_ptr<xgboost::DMatrix>{xgboost::DMatrix::Create(
-      iter, proxy, p_ref, reset, next, missing, n_threads, max_bin, max_quantile_blocks)};
+  *out = new std::shared_ptr<xgboost::DMatrix>{
+      xgboost::DMatrix::Create(iter, proxy, p_ref, reset, next, missing, n_threads, max_bin)};
   API_END();
 }
 
@@ -408,6 +415,7 @@ XGB_DLL int XGExtMemQuantileDMatrixCreateFromCallback(DataIterHandle iter, DMatr
 
   xgboost_CHECK_C_ARG_PTR(config);
   auto jconfig = Json::Load(StringView{config});
+  WarnDeprecatedMaxQuantileBlocks(jconfig);
   auto missing = GetMissing(jconfig);
   std::int32_t n_threads = OptionalArg<Integer, std::int64_t>(jconfig, "nthread", 0);
   auto max_bin = OptionalArg<Integer, std::int64_t>(jconfig, "max_bin", 256);
@@ -415,8 +423,6 @@ XGB_DLL int XGExtMemQuantileDMatrixCreateFromCallback(DataIterHandle iter, DMatr
   std::string cache = RequiredArg<String>(jconfig, "cache_prefix", __func__);
   auto min_cache_page_bytes = OptionalArg<Integer, std::int64_t>(jconfig, "min_cache_page_bytes",
                                                                  cuda_impl::AutoCachePageBytes());
-  auto max_quantile_blocks = OptionalArg<Integer, std::int64_t>(
-      jconfig, "max_quantile_blocks", std::numeric_limits<std::int64_t>::max());
   auto cache_host_ratio =
       OptionalArg<Number, float>(jconfig, "cache_host_ratio", cuda_impl::AutoHostRatio());
 
@@ -426,8 +432,8 @@ XGB_DLL int XGExtMemQuantileDMatrixCreateFromCallback(DataIterHandle iter, DMatr
 
   auto config =
       ExtMemConfig{cache, on_host, cache_host_ratio, min_cache_page_bytes, missing, n_threads};
-  *out = new std::shared_ptr<xgboost::DMatrix>{xgboost::DMatrix::Create(
-      iter, proxy, p_ref, reset, next, max_bin, max_quantile_blocks, config)};
+  *out = new std::shared_ptr<xgboost::DMatrix>{
+      xgboost::DMatrix::Create(iter, proxy, p_ref, reset, next, max_bin, config)};
   API_END();
 }
 
@@ -502,12 +508,11 @@ XGB_DLL int XGDMatrixCreateFromColumnar(char const *data, char const *c_json_con
   auto config = Json::Load(c_json_config);
   float missing = GetMissing(config);
   auto n_threads = OptionalArg<Integer, std::int64_t>(config, "nthread", 0);
-  auto data_split_mode =
-      static_cast<DataSplitMode>(OptionalArg<Integer, int64_t>(config, "data_split_mode", 0));
+  auto data_split_mode = OptionalArg<Integer, int64_t>(config, "data_split_mode", 0);
 
   data::ColumnarAdapter adapter{data};
-  *out = new std::shared_ptr<DMatrix>(
-      DMatrix::Create(&adapter, missing, n_threads, "", data_split_mode));
+  ValidateCAPIDataSplitMode(data_split_mode);
+  *out = new std::shared_ptr<DMatrix>(DMatrix::Create(&adapter, missing, n_threads));
 
   API_END();
 }
@@ -524,11 +529,10 @@ XGB_DLL int XGDMatrixCreateFromCSR(char const *indptr, char const *indices, char
   auto config = Json::Load(StringView{c_json_config});
   float missing = GetMissing(config);
   auto n_threads = OptionalArg<Integer, int64_t>(config, "nthread", 0);
-  auto data_split_mode =
-      static_cast<DataSplitMode>(OptionalArg<Integer, int64_t>(config, "data_split_mode", 0));
+  auto data_split_mode = OptionalArg<Integer, int64_t>(config, "data_split_mode", 0);
   xgboost_CHECK_C_ARG_PTR(out);
-  *out = new std::shared_ptr<DMatrix>(
-      DMatrix::Create(&adapter, missing, n_threads, "", data_split_mode));
+  ValidateCAPIDataSplitMode(data_split_mode);
+  *out = new std::shared_ptr<DMatrix>(DMatrix::Create(&adapter, missing, n_threads));
   API_END();
 }
 
@@ -541,11 +545,10 @@ XGB_DLL int XGDMatrixCreateFromDense(char const *data, char const *c_json_config
   auto config = Json::Load(StringView{c_json_config});
   float missing = GetMissing(config);
   auto n_threads = OptionalArg<Integer, int64_t>(config, "nthread", 0);
-  auto data_split_mode =
-      static_cast<DataSplitMode>(OptionalArg<Integer, int64_t>(config, "data_split_mode", 0));
+  auto data_split_mode = OptionalArg<Integer, int64_t>(config, "data_split_mode", 0);
   xgboost_CHECK_C_ARG_PTR(out);
-  *out = new std::shared_ptr<DMatrix>(
-      DMatrix::Create(&adapter, missing, n_threads, "", data_split_mode));
+  ValidateCAPIDataSplitMode(data_split_mode);
+  *out = new std::shared_ptr<DMatrix>(DMatrix::Create(&adapter, missing, n_threads));
   API_END();
 }
 
@@ -561,12 +564,11 @@ XGB_DLL int XGDMatrixCreateFromCSC(char const *indptr, char const *indices, char
   xgboost_CHECK_C_ARG_PTR(c_json_config);
   auto config = Json::Load(StringView{c_json_config});
   float missing = GetMissing(config);
-  auto n_threads = OptionalArg<Integer, int64_t>(config, "nthread", common::OmpGetNumThreads(0));
-  auto data_split_mode =
-      static_cast<DataSplitMode>(OptionalArg<Integer, int64_t>(config, "data_split_mode", 0));
+  auto n_threads = OptionalArg<Integer, int64_t>(config, "nthread", common::GetNumThreads(0));
+  auto data_split_mode = OptionalArg<Integer, int64_t>(config, "data_split_mode", 0);
   xgboost_CHECK_C_ARG_PTR(out);
-  *out = new std::shared_ptr<DMatrix>(
-      DMatrix::Create(&adapter, missing, n_threads, "", data_split_mode));
+  ValidateCAPIDataSplitMode(data_split_mode);
+  *out = new std::shared_ptr<DMatrix>(DMatrix::Create(&adapter, missing, n_threads));
 
   API_END();
 }
@@ -766,7 +768,7 @@ XGB_DLL int XGDMatrixGetCategories(DMatrixHandle handle, char const * /*config*/
   auto const cats = p_fmat->Cats();
   xgboost_CHECK_C_ARG_PTR(out);
   if (cats->Empty()) {
-    out = nullptr;
+    *out = nullptr;
   } else {
     auto new_cats = CopyCatContainer(p_fmat->Ctx(), cats, p_fmat->Info().num_col_);
     *out = new_cats;
@@ -922,9 +924,8 @@ XGB_DLL int XGDMatrixNumNonMissing(DMatrixHandle handle, bst_ulong *out) {
 }
 
 XGB_DLL int XGDMatrixDataSplitMode(DMatrixHandle handle, bst_ulong *out) {
-  return GetDMatrixIntegralInfo(handle, out, [](DMatrix const *p_fmat) {
-    return static_cast<bst_ulong>(p_fmat->Info().data_split_mode);
-  });
+  return GetDMatrixIntegralInfo(handle, out,
+                                [](DMatrix const *) { return static_cast<bst_ulong>(0); });
 }
 
 XGB_DLL int XGDMatrixGetDataAsCSR(DMatrixHandle const handle, char const *config,
@@ -968,41 +969,25 @@ void GetCutImpl(Context const *ctx, std::shared_ptr<DMatrix> p_m,
   auto &data = *p_data;
   for (auto const &page : p_m->GetBatches<Page>(ctx, {})) {
     auto const &cut = page.Cuts();
-
     auto const &ptrs = cut.Ptrs();
-    indptr.resize(ptrs.size());
-
     auto const &vals = cut.Values();
-    auto const &mins = cut.MinValues();
-
-    bst_feature_t n_features = p_m->Info().num_col_;
     auto ft = p_m->Info().feature_types.ConstHostSpan();
-    std::size_t n_categories = std::count_if(ft.cbegin(), ft.cend(),
-                                             [](auto t) { return t == FeatureType::kCategorical; });
-    data.resize(vals.size() + n_features - n_categories);  // |vals| + |mins|
-    std::size_t i{0}, n_numeric{0};
-    for (bst_feature_t fidx = 0; fidx < n_features; ++fidx) {
-      CHECK_LT(i, data.size());
-      bool is_numeric = !common::IsCat(ft, fidx);
-      if (is_numeric) {
-        data[i] = mins[fidx];
-        i++;
+
+    indptr.resize(ptrs.size());
+    data.clear();
+
+    for (bst_feature_t fidx = 0; fidx < p_m->Info().num_col_; ++fidx) {
+      indptr[fidx] = data.size();
+
+      if (!common::IsCat(ft, fidx)) {
+        data.push_back(common::HistogramCuts::NumericBinLowerBound(ptrs, vals, fidx, ptrs[fidx]));
       }
+
       auto beg = ptrs[fidx];
       auto end = ptrs[fidx + 1];
-      CHECK_LE(end, data.size());
-      std::copy(vals.cbegin() + beg, vals.cbegin() + end, data.begin() + i);
-      i += (end - beg);
-      // shift by min values.
-      indptr[fidx] = ptrs[fidx] + n_numeric;
-      if (is_numeric) {
-        n_numeric++;
-      }
+      data.insert(data.end(), vals.cbegin() + beg, vals.cbegin() + end);
     }
-    CHECK_EQ(n_numeric, n_features - n_categories);
-
     indptr.back() = data.size();
-    CHECK_EQ(indptr.back(), vals.size() + mins.size() - n_categories);
     break;
   }
 }
@@ -1088,8 +1073,38 @@ XGB_DLL int XGBoosterReset(BoosterHandle handle) {
 
 XGB_DLL int XGBoosterSetParam(BoosterHandle handle, const char *name, const char *value) {
   API_BEGIN();
+  xgboost_CHECK_C_ARG_PTR(name);
+  xgboost_CHECK_C_ARG_PTR(value);
+  Json config{Object{}};
+  std::vector<Json> pair;
+  pair.emplace_back(String{std::string{name}});
+  pair.emplace_back(String{std::string{value}});
+  std::vector<Json> params;
+  params.emplace_back(Array{std::move(pair)});
+  config["params"] = Array{std::move(params)};
+  std::string s_config;
+  Json::Dump(config, &s_config);
+  return XGBoosterSetParams(handle, s_config.c_str());
+  API_END();
+}
+
+XGB_DLL int XGBoosterSetParams(BoosterHandle handle, char const *config) {
+  API_BEGIN();
   CHECK_HANDLE();
-  static_cast<Learner *>(handle)->SetParam(name, value);
+  xgboost_CHECK_C_ARG_PTR(config);
+  Json j_config{Json::Load(StringView{config})};
+  CHECK(IsA<Object>(j_config)) << "Booster parameter configuration must be a JSON object.";
+  auto const &params = get<Array const>(j_config["params"]);
+
+  Args args;
+  args.reserve(params.size());
+  for (auto const &j_param : params) {
+    CHECK(IsA<Array>(j_param)) << "Each booster parameter must be a JSON array.";
+    auto const &pair = get<Array const>(j_param);
+    CHECK_EQ(pair.size(), 2) << "Each booster parameter must contain a name and value.";
+    args.emplace_back(get<String const>(pair[0]), get<String const>(pair[1]));
+  }
+  static_cast<Learner *>(handle)->Configure(args);
   API_END();
 }
 
@@ -1225,48 +1240,6 @@ XGB_DLL int XGBoosterTrainOneIter(BoosterHandle handle, DMatrixHandle dtrain, in
   API_END();
 }
 
-typedef char const *JArrayStr;  // NOLINT
-
-// Hidden, working-in-progress support for reduced gradient.
-/**
- * @brief Use a different type of gradient for tree split.
- *
- * @param split_grad Gradient for finding tree splits.
- * @param split_hess Hessian for finding tree splits.
- * @param value_grad Gradient for calculating tree leaf weights.
- * @param value_hess Hessian for calculating tree leaf weights.
- */
-XGB_DLL int XGBoosterTrainOneIterWithSplitGrad(BoosterHandle handle, DMatrixHandle dtrain, int iter,
-                                               JArrayStr split_grad, JArrayStr split_hess,
-                                               JArrayStr value_grad, JArrayStr value_hess) {
-  API_BEGIN();
-  CHECK_HANDLE();
-  auto *learner = static_cast<Learner *>(handle);
-  GradientContainer gpair;
-  auto ctx = learner->Ctx();
-  {
-    ArrayInterface<2, false> i_grad{StringView{split_grad}};
-    ArrayInterface<2, false> i_hess{StringView{split_hess}};
-    StringView msg{"Mismatched shape between the gradient and hessian."};
-    CHECK_EQ(i_grad.Shape<0>(), i_hess.Shape<0>()) << msg;
-    CHECK_EQ(i_grad.Shape<1>(), i_hess.Shape<1>()) << msg;
-    CopyGradientFromArrays(ctx, i_grad, i_hess, &gpair.gpair);
-  }
-  {
-    ArrayInterface<2, false> i_grad{StringView{value_grad}};
-    ArrayInterface<2, false> i_hess{StringView{value_hess}};
-    StringView msg{"Mismatched shape between the gradient and hessian."};
-    CHECK_EQ(i_grad.Shape<0>(), i_hess.Shape<0>()) << msg;
-    CHECK_EQ(i_grad.Shape<1>(), i_hess.Shape<1>()) << msg;
-    CopyGradientFromArrays(ctx, i_grad, i_hess, &gpair.value_gpair);
-  }
-
-  auto p_fmat = CastDMatrixHandle(dtrain);
-  learner->BoostOneIter(iter, p_fmat, &gpair);
-
-  API_END();
-}
-
 XGB_DLL int XGBoosterEvalOneIter(BoosterHandle handle, int iter, DMatrixHandle dmats[],
                                  const char *evnames[], xgboost::bst_ulong len,
                                  const char **out_str) {
@@ -1291,27 +1264,6 @@ XGB_DLL int XGBoosterEvalOneIter(BoosterHandle handle, int iter, DMatrixHandle d
   API_END();
 }
 
-XGB_DLL int XGBoosterPredict(BoosterHandle handle, DMatrixHandle dmat, int option_mask,
-                             unsigned ntree_limit, int training, xgboost::bst_ulong *len,
-                             const bst_float **out_result) {
-  API_BEGIN();
-  CHECK_HANDLE();
-  auto *learner = static_cast<Learner *>(handle);
-  auto &entry = learner->GetThreadLocal().prediction_entry;
-  auto iteration_end = GetIterationFromTreeLimit(ntree_limit, learner);
-  learner->Predict(*static_cast<std::shared_ptr<DMatrix> *>(dmat), (option_mask & 1) != 0,
-                   &entry.predictions, 0, iteration_end, static_cast<bool>(training),
-                   (option_mask & 2) != 0, (option_mask & 4) != 0, (option_mask & 8) != 0,
-                   (option_mask & 16) != 0);
-
-  xgboost_CHECK_C_ARG_PTR(len);
-  xgboost_CHECK_C_ARG_PTR(out_result);
-
-  *out_result = dmlc::BeginPtr(entry.predictions.ConstHostVector());
-  *len = static_cast<xgboost::bst_ulong>(entry.predictions.Size());
-  API_END();
-}
-
 XGB_DLL int XGBoosterPredictFromDMatrix(BoosterHandle handle, DMatrixHandle dmat,
                                         char const *c_json_config,
                                         xgboost::bst_ulong const **out_shape,
@@ -1327,21 +1279,18 @@ XGB_DLL int XGBoosterPredictFromDMatrix(BoosterHandle handle, DMatrixHandle dmat
   auto config = Json::Load(StringView{c_json_config});
 
   auto *learner = static_cast<Learner *>(handle);
-  auto &entry = learner->GetThreadLocal().prediction_entry;
+  auto &predictions = learner->GetThreadLocal().predictions;
   auto p_m = *static_cast<std::shared_ptr<DMatrix> *>(dmat);
 
   auto type = PredictionType(RequiredArg<Integer>(config, "type", __func__));
+  CHECK_LE(static_cast<unsigned>(type), static_cast<unsigned>(PredictionType::kLeaf))
+      << "Unknown prediction type.";
   auto iteration_begin = RequiredArg<Integer>(config, "iteration_begin", __func__);
   auto iteration_end = RequiredArg<Integer>(config, "iteration_end", __func__);
 
-  auto const &j_config = get<Object const>(config);
-  auto ntree_limit_it = j_config.find("ntree_limit");
-  if (ntree_limit_it != j_config.cend() && !IsA<Null>(ntree_limit_it->second) &&
-      get<Integer const>(ntree_limit_it->second) != 0) {
-    CHECK(iteration_end == 0)
-        << "Only one of the `ntree_limit` or `iteration_range` can be specified.";
-    LOG(WARNING) << "`ntree_limit` is deprecated, use `iteration_range` instead.";
-    iteration_end = GetIterationFromTreeLimit(get<Integer const>(ntree_limit_it->second), learner);
+  if (get<Object const>(config).count("ntree_limit") != 0) {
+    LOG(FATAL)
+        << "`ntree_limit` is no longer supported. Use `iteration_begin` and `iteration_end`.";
   }
 
   bool approximate =
@@ -1351,25 +1300,18 @@ XGB_DLL int XGBoosterPredictFromDMatrix(BoosterHandle handle, DMatrixHandle dmat
   bool interactions =
       type == PredictionType::kInteraction || type == PredictionType::kApproxInteraction;
   bool training = RequiredArg<Boolean>(config, "training", __func__);
-  learner->Predict(p_m, type == PredictionType::kMargin, &entry.predictions, iteration_begin,
-                   iteration_end, training, type == PredictionType::kLeaf, contribs, approximate,
-                   interactions);
+  bool strict_shape = RequiredArg<Boolean>(config, "strict_shape", __func__);
+  auto &shape = learner->GetThreadLocal().prediction_shape;
+  shape = learner->Predict(p_m, type == PredictionType::kMargin, &predictions, iteration_begin,
+                           iteration_end, training, type == PredictionType::kLeaf, contribs,
+                           approximate, interactions, strict_shape);
 
   xgboost_CHECK_C_ARG_PTR(out_result);
-  *out_result = dmlc::BeginPtr(entry.predictions.ConstHostVector());
-
-  auto &shape = learner->GetThreadLocal().prediction_shape;
-  auto chunksize = p_m->Info().num_row_ == 0 ? 0 : entry.predictions.Size() / p_m->Info().num_row_;
-  auto rounds = iteration_end - iteration_begin;
-  rounds = rounds == 0 ? learner->BoostedRounds() : rounds;
-  // Determine shape
-  bool strict_shape = RequiredArg<Boolean>(config, "strict_shape", __func__);
+  *out_result = dmlc::BeginPtr(predictions.ConstHostVector());
 
   xgboost_CHECK_C_ARG_PTR(out_dim);
   xgboost_CHECK_C_ARG_PTR(out_shape);
-
-  CalcPredictShape(strict_shape, type, p_m->Info().num_row_, p_m->Info().num_col_, chunksize,
-                   learner->Groups(), rounds, &shape, out_dim);
+  *out_dim = shape.size();
   *out_shape = dmlc::BeginPtr(shape);
   API_END();
 }
@@ -1383,21 +1325,14 @@ void InplacePredictImpl(std::shared_ptr<DMatrix> p_m, char const *c_json_config,
   HostDeviceVector<float> *p_predt{nullptr};
   auto type = PredictionType(RequiredArg<Integer>(config, "type", __func__));
   float missing = GetMissing(config);
-  learner->InplacePredict(p_m, type, missing, &p_predt,
-                          RequiredArg<Integer>(config, "iteration_begin", __func__),
-                          RequiredArg<Integer>(config, "iteration_end", __func__));
-  CHECK(p_predt);
   auto &shape = learner->GetThreadLocal().prediction_shape;
-  auto const &info = p_m->Info();
-  auto n_samples = info.num_row_;
-  auto n_features = info.num_col_;
-  auto chunksize = n_samples == 0 ? 0 : p_predt->Size() / n_samples;
   bool strict_shape = RequiredArg<Boolean>(config, "strict_shape", __func__);
-
+  shape = learner->InplacePredict(
+      p_m, type, missing, &p_predt, RequiredArg<Integer>(config, "iteration_begin", __func__),
+      RequiredArg<Integer>(config, "iteration_end", __func__), strict_shape);
+  CHECK(p_predt);
   xgboost_CHECK_C_ARG_PTR(out_dim);
-  CalcPredictShape(strict_shape, type, n_samples, n_features, chunksize, learner->Groups(),
-                   learner->BoostedRounds(), &shape, out_dim);
-  CHECK_GE(p_predt->Size(), n_samples);
+  *out_dim = shape.size();
 
   xgboost_CHECK_C_ARG_PTR(out_result);
   xgboost_CHECK_C_ARG_PTR(out_shape);
@@ -1758,7 +1693,7 @@ XGB_DLL int XGBoosterGetCategories(BoosterHandle handle, char const * /*config*/
   auto const cats = bst->Cats();
   xgboost_CHECK_C_ARG_PTR(out);
   if (cats->Empty()) {
-    out = nullptr;
+    *out = nullptr;
   } else {
     auto new_cats = CopyCatContainer(bst->Ctx(), cats, bst->GetNumFeature());
     *out = new_cats;

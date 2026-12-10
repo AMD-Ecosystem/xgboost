@@ -17,9 +17,7 @@
 #include <tuple>        // for get, apply
 #include <type_traits>  // for remove_pointer_t, remove_reference
 
-#include "../collective/allgather.h"          // for AllgatherStrings
 #include "../collective/allreduce.h"          // for Allreduce
-#include "../collective/communicator-inl.h"   // for GetRank, IsFederated
 #include "../common/algorithm.h"              // for StableSort
 #include "../common/api_entry.h"              // for XGBAPIThreadLocalEntry
 #include "../common/error_msg.h"              // for GroupSize, GroupWeight, InfInData
@@ -451,12 +449,9 @@ MetaInfo MetaInfo::Slice(Context const* ctx, common::Span<bst_idx_t const> ridxs
 
   out.labels_upper_bound_.HostVector() = Gather(this->labels_upper_bound_.HostVector(), ridxs);
   out.labels_lower_bound_.HostVector() = Gather(this->labels_lower_bound_.HostVector(), ridxs);
-  // weights
-  if (this->weights_.Size() + 1 == this->group_ptr_.size()) {
-    auto& h_weights = out.weights_.HostVector();
-    // Assuming all groups are available.
-    out.weights_.HostVector() = h_weights;
-  } else {
+  // Weights for ranking are defined per query group and can't be selected by row index.
+  // Like the groups, they are left for the caller to set.
+  if (this->weights_.Size() + 1 != this->group_ptr_.size()) {
     out.weights_.HostVector() = Gather(this->weights_.HostVector(), ridxs);
   }
 
@@ -684,42 +679,19 @@ void MetaInfo::SetInfoFromHost(Context const* ctx, StringView key, Json arr) {
 }
 
 void MetaInfo::SetFeatureInfo(const char* key, const char** info, const bst_ulong size) {
-  bool is_col_split = this->IsColumnSplit();
-
-  if (size != 0 && this->num_col_ != 0 && !is_col_split) {
+  if (size != 0 && this->num_col_ != 0) {
     CHECK_EQ(size, this->num_col_) << "Length of " << key << " must be equal to number of columns.";
     CHECK(info);
   }
 
-  // Gather column info when data is split by columns
-  auto gather_columns = [is_col_split, key, n_columns = this->num_col_](auto const& inputs) {
-    if (is_col_split) {
-      std::remove_const_t<std::remove_reference_t<decltype(inputs)>> result;
-      auto rc = collective::AllgatherStrings(inputs, &result);
-      collective::SafeColl(rc);
-      CHECK_EQ(result.size(), n_columns)
-          << "Length of " << key << " must be equal to number of columns.";
-      return result;
-    }
-    return inputs;
-  };
-
   if (StringView{key} == "feature_type") {  // NOLINT
     this->feature_type_names.clear();
     std::copy(info, info + size, std::back_inserter(feature_type_names));
-    feature_type_names = gather_columns(feature_type_names);
     auto& h_feature_types = feature_types.HostVector();
     this->has_categorical_ = LoadFeatureType(feature_type_names, &h_feature_types);
   } else if (StringView{key} == "feature_name") {  // NOLINT
     feature_names.clear();
-    if (is_col_split) {
-      auto const rank = collective::GetRank();
-      std::transform(info, info + size, std::back_inserter(feature_names),
-                     [rank](char const* elem) { return std::to_string(rank) + "." + elem; });
-    } else {
-      std::copy(info, info + size, std::back_inserter(feature_names));
-    }
-    feature_names = gather_columns(feature_names);
+    std::copy(info, info + size, std::back_inserter(feature_names));
   } else {
     LOG(FATAL) << "Unknown feature info name: " << key;
   }
@@ -815,10 +787,8 @@ void MetaInfo::Extend(MetaInfo const& that, bool accumulate_rows, bool check_col
   }
 }
 
-void MetaInfo::SynchronizeNumberOfColumns(Context const* ctx, DataSplitMode split_mode) {
-  this->data_split_mode = split_mode;
-  auto op = IsColumnSplit() ? collective::Op::kSum : collective::Op::kMax;
-  auto rc = collective::Allreduce(ctx, linalg::MakeVec(&num_col_, 1), op);
+void MetaInfo::SynchronizeNumberOfColumns(Context const* ctx) {
+  auto rc = collective::Allreduce(ctx, linalg::MakeVec(&num_col_, 1), collective::Op::kMax);
   collective::SafeColl(rc);
 }
 
@@ -888,12 +858,6 @@ void MetaInfo::Validate(DeviceOrd device) const {
 void MetaInfo::SetInfoFromCUDA(Context const*, StringView, Json) { common::AssertGPUSupport(); }
 #endif  // !defined(XGBOOST_USE_CUDA)
 
-bool MetaInfo::IsVerticalFederated() const { return collective::IsFederated() && IsColumnSplit(); }
-
-bool MetaInfo::ShouldHaveLabels() const {
-  return !IsVerticalFederated() || collective::GetRank() == 0;
-}
-
 [[nodiscard]] CatContainer const* MetaInfo::Cats() const { return this->cats_.get(); }
 [[nodiscard]] CatContainer* MetaInfo::Cats() { return this->cats_.get(); }
 
@@ -944,7 +908,7 @@ DMatrix* TryLoadBinary(std::string fname, bool silent) {
 }
 }  // namespace
 
-DMatrix* DMatrix::Load(const std::string& uri, bool silent, DataSplitMode data_split_mode) {
+DMatrix* DMatrix::Load(const std::string& uri, bool silent) {
   auto dlm_pos = uri.find('#');
   CHECK(dlm_pos == std::string::npos)
       << "External memory training with text input has been removed.";
@@ -966,17 +930,15 @@ DMatrix* DMatrix::Load(const std::string& uri, bool silent, DataSplitMode data_s
   std::unique_ptr<dmlc::Parser<std::uint32_t>> parser(
       dmlc::Parser<std::uint32_t>::Create(fname.c_str(), partid, npart, "auto"));
   data::FileAdapter adapter(parser.get());
-  return DMatrix::Create(&adapter, std::numeric_limits<float>::quiet_NaN(), Context{}.Threads(), "",
-                         data_split_mode);
+  return DMatrix::Create(&adapter, std::numeric_limits<float>::quiet_NaN(), Context{}.Threads());
 }
 
 template <typename DataIterHandle, typename DMatrixHandle, typename DataIterResetCallback,
           typename XGDMatrixCallbackNext>
 DMatrix* DMatrix::Create(DataIterHandle iter, DMatrixHandle proxy, std::shared_ptr<DMatrix> ref,
                          DataIterResetCallback* reset, XGDMatrixCallbackNext* next, float missing,
-                         int nthread, bst_bin_t max_bin, std::int64_t max_quantile_blocks) {
-  return new data::IterativeDMatrix(iter, proxy, ref, reset, next, missing, nthread, max_bin,
-                                    max_quantile_blocks);
+                         int nthread, bst_bin_t max_bin) {
+  return new data::IterativeDMatrix(iter, proxy, ref, reset, next, missing, nthread, max_bin);
 }
 
 template <typename DataIterHandle, typename DMatrixHandle, typename DataIterResetCallback,
@@ -990,17 +952,16 @@ template <typename DataIterHandle, typename DMatrixHandle, typename DataIterRese
           typename XGDMatrixCallbackNext>
 DMatrix* DMatrix::Create(DataIterHandle iter, DMatrixHandle proxy, std::shared_ptr<DMatrix> ref,
                          DataIterResetCallback* reset, XGDMatrixCallbackNext* next,
-                         bst_bin_t max_bin, std::int64_t max_quantile_blocks,
-                         ExtMemConfig const& config) {
-  return new data::ExtMemQuantileDMatrix{
-      iter, proxy, ref, reset, next, max_bin, max_quantile_blocks, config};
+                         bst_bin_t max_bin, ExtMemConfig const& config) {
+  return new data::ExtMemQuantileDMatrix{iter, proxy, ref, reset, next, max_bin, config};
 }
 
-template DMatrix*
-DMatrix::Create<DataIterHandle, DMatrixHandle, DataIterResetCallback, XGDMatrixCallbackNext>(
-    DataIterHandle iter, DMatrixHandle proxy, std::shared_ptr<DMatrix> ref,
-    DataIterResetCallback* reset, XGDMatrixCallbackNext* next, float missing, int nthread,
-    int max_bin, std::int64_t max_quantile_blocks);
+template DMatrix* DMatrix::Create<DataIterHandle, DMatrixHandle, DataIterResetCallback,
+                                  XGDMatrixCallbackNext>(DataIterHandle iter, DMatrixHandle proxy,
+                                                         std::shared_ptr<DMatrix> ref,
+                                                         DataIterResetCallback* reset,
+                                                         XGDMatrixCallbackNext* next, float missing,
+                                                         int nthread, int max_bin);
 
 template DMatrix* DMatrix::Create<DataIterHandle, DMatrixHandle, DataIterResetCallback,
                                   XGDMatrixCallbackNext>(DataIterHandle iter, DMatrixHandle proxy,
@@ -1011,19 +972,18 @@ template DMatrix* DMatrix::Create<DataIterHandle, DMatrixHandle, DataIterResetCa
 template DMatrix*
 DMatrix::Create<DataIterHandle, DMatrixHandle, DataIterResetCallback, XGDMatrixCallbackNext>(
     DataIterHandle, DMatrixHandle, std::shared_ptr<DMatrix>, DataIterResetCallback*,
-    XGDMatrixCallbackNext*, bst_bin_t, std::int64_t, ExtMemConfig const&);
+    XGDMatrixCallbackNext*, bst_bin_t, ExtMemConfig const&);
 
 template <typename AdapterT>
-DMatrix* DMatrix::Create(AdapterT* adapter, float missing, int nthread, const std::string&,
-                         DataSplitMode data_split_mode) {
-  return new data::SimpleDMatrix(adapter, missing, nthread, data_split_mode);
+DMatrix* DMatrix::Create(AdapterT* adapter, float missing, int nthread, const std::string&) {
+  return new data::SimpleDMatrix(adapter, missing, nthread);
 }
 
 // Instantiate the factory function for various adapters
-#define INSTANTIATION_CREATE(_AdapterT)                               \
-  template DMatrix* DMatrix::Create<data::_AdapterT>(                 \
-      data::_AdapterT * adapter, float missing, std::int32_t nthread, \
-      const std::string& cache_prefix, DataSplitMode data_split_mode);
+#define INSTANTIATION_CREATE(_AdapterT)                                                        \
+  template DMatrix* DMatrix::Create<data::_AdapterT>(data::_AdapterT * adapter, float missing, \
+                                                     std::int32_t nthread,                     \
+                                                     const std::string& cache_prefix);
 
 INSTANTIATION_CREATE(DenseAdapter)
 INSTANTIATION_CREATE(ArrayAdapter)
@@ -1036,29 +996,37 @@ INSTANTIATION_CREATE(ColumnarAdapter)
 
 template DMatrix* DMatrix::Create(
     data::IteratorAdapter<DataIterHandle, XGBCallbackDataIterNext, XGBoostBatchCSR>* adapter,
-    float missing, int nthread, std::string const& cache_prefix, DataSplitMode data_split_mode);
+    float missing, int nthread, std::string const& cache_prefix);
 
-SparsePage SparsePage::GetTranspose(int num_columns, int32_t n_threads) const {
+SparsePage SparsePage::GetTranspose(bst_feature_t num_columns, std::int32_t n_threads) const {
+  CHECK_GE(n_threads, 1);
   SparsePage transpose;
   common::ParallelGroupBuilder<Entry, bst_idx_t> builder(&transpose.offset.HostVector(),
                                                          &transpose.data.HostVector());
   builder.InitBudget(num_columns, n_threads);
-  long batch_size = static_cast<long>(this->Size());  // NOLINT(*)
+  // Use the same logical partitions for budgeting and filling, regardless of the
+  // number of workers the runtime supplies to either pass.
+  auto const block_size = common::DivRoundUp(this->Size(), static_cast<std::size_t>(n_threads));
   auto page = this->GetView();
-  common::ParallelFor(batch_size, n_threads, [&](long i) {  // NOLINT(*)
-    int tid = omp_get_thread_num();
-    auto inst = page[i];
-    for (const auto& entry : inst) {
-      builder.AddBudget(entry.index, tid);
+  auto for_each_row = [&](auto&& fn) {
+    common::ParallelFor(n_threads, n_threads, [&](auto block_id) {
+      auto begin = block_id * block_size;
+      auto end = std::min(begin + block_size, this->Size());
+      for (auto i = begin; i < end; ++i) {
+        fn(i, block_id);
+      }
+    });
+  };
+  for_each_row([&](auto i, auto block_id) {
+    for (auto const& entry : page[i]) {
+      builder.AddBudget(entry.index, block_id);
     }
   });
   builder.InitStorage();
-  common::ParallelFor(batch_size, n_threads, [&](long i) {  // NOLINT(*)
-    int tid = omp_get_thread_num();
-    auto inst = page[i];
-    for (const auto& entry : inst) {
+  for_each_row([&](auto i, auto block_id) {
+    for (auto const& entry : page[i]) {
       builder.Push(entry.index, Entry(static_cast<bst_uint>(this->base_rowid + i), entry.fvalue),
-                   tid);
+                   block_id);
     }
   });
 
@@ -1075,16 +1043,20 @@ bool SparsePage::IsIndicesSorted(int32_t n_threads) const {
   auto& h_data = this->data.HostVector();
   n_threads = std::max(std::min(static_cast<std::size_t>(n_threads), this->Size()),
                        static_cast<std::size_t>(1));
-  std::vector<int32_t> is_sorted_tloc(n_threads, 0);
-  common::ParallelFor(this->Size(), n_threads, [&](auto i) {
-    auto beg = h_offset[i];
-    auto end = h_offset[i + 1];
-    is_sorted_tloc[omp_get_thread_num()] +=
-        !!std::is_sorted(h_data.begin() + beg, h_data.begin() + end, Entry::CmpIndex);
+  common::MemStackAllocator<bool, common::DefaultMaxThreads()> sorted(n_threads, true);
+  auto const block_size = common::DivRoundUp(this->Size(), static_cast<std::size_t>(n_threads));
+  common::ParallelFor(n_threads, n_threads, [&](auto block_id) {
+    auto const begin = block_id * block_size;
+    auto const end = std::min(begin + block_size, this->Size());
+    for (auto i = begin; i < end; ++i) {
+      if (!std::is_sorted(h_data.begin() + h_offset[i], h_data.begin() + h_offset[i + 1],
+                          Entry::CmpIndex)) {
+        sorted[block_id] = false;
+        break;
+      }
+    }
   });
-  auto is_sorted = std::accumulate(is_sorted_tloc.cbegin(), is_sorted_tloc.cend(),
-                                   static_cast<size_t>(0)) == this->Size();
-  return is_sorted;
+  return std::all_of(sorted.cbegin(), sorted.cend(), [](bool value) { return value; });
 }
 
 void SparsePage::SortIndices(int32_t n_threads) {
@@ -1143,7 +1115,7 @@ bst_idx_t SparsePage::Push(AdapterBatchT const& batch, float missing, std::int32
   auto& data_vec = data.HostVector();
 
   size_t builder_base_row_offset = this->Size();
-  common::ParallelGroupBuilder<Entry, std::remove_reference<decltype(offset_vec)>::type::value_type,
+  common::ParallelGroupBuilder<Entry, std::remove_reference_t<decltype(offset_vec)>::value_type,
                                kIsRowMajor>
       builder(&offset_vec, &data_vec, builder_base_row_offset);
   // Estimate expected number of rows by using last element in batch
@@ -1161,6 +1133,7 @@ bst_idx_t SparsePage::Push(AdapterBatchT const& batch, float missing, std::int32
   if (batch_size == 0) {
     return max_columns;
   }
+  nthread = static_cast<std::int32_t>(std::min<std::size_t>(nthread, batch_size));
   const size_t thread_size = batch_size / nthread;
 
   builder.InitBudget(expected_rows, nthread);

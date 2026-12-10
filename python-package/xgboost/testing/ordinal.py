@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 
 from .._typing import EvalsLog
+from ..compat import import_cudf
 from ..core import DMatrix, ExtMemQuantileDMatrix, QuantileDMatrix
 from ..data import _lazy_load_cudf_is_cat
 from ..training import train
@@ -34,7 +35,7 @@ def get_df_impl(device: Device) -> Tuple[Type, Type]:
         Df = pd.DataFrame
         Ser = pd.Series
     else:
-        import cudf
+        cudf = import_cudf()
 
         Df = cudf.DataFrame
         Ser = cudf.Series
@@ -69,7 +70,7 @@ def run_cat_container(device: Device) -> None:
     def run_dispatch(device: Device, DMatrixT: Type) -> None:
         Df, _ = get_df_impl(device)
         # Basic test with a single feature
-        df = Df({"c": ["cdef", "abc"]}, dtype="category")
+        df = Df({"c": ["猫", "café"]}, dtype="category")
         categories = df.c.cat.categories
 
         Xy = DMatrixT(df, enable_categorical=True)
@@ -86,15 +87,15 @@ def run_cat_container(device: Device) -> None:
             )
 
         # Test with missing values.
-        df = Df({"c": ["cdef", None, "abc", "abc"]}, dtype="category")
+        df = Df({"c": ["猫", None, "café", "café"]}, dtype="category")
         Xy = DMatrixT(df, enable_categorical=True)
 
         cats = Xy.get_categories(export_to_arrow=True).to_arrow()
         assert cats is not None
         cats_id = dict(cats)
         ser = cats_id["c"].to_pandas()
-        assert ser.iloc[0] == "abc"
-        assert ser.iloc[1] == "cdef"
+        assert ser.iloc[0] == "café"
+        assert ser.iloc[1] == "猫"
         assert ser.size == 2
 
         csr = Xy.get_data()
@@ -107,7 +108,7 @@ def run_cat_container(device: Device) -> None:
         comp_booster(device, Xy, "dart")
 
         # Test with explicit null-terminated strings.
-        df = Df({"c": ["cdef", None, "abc", "abc\0"]}, dtype="category")
+        df = Df({"c": ["猫", None, "café", "café\0", ""]}, dtype="category")
         Xy = DMatrixT(df, enable_categorical=True)
 
         comp_booster(device, Xy, "gbtree")
@@ -123,8 +124,6 @@ def run_cat_container(device: Device) -> None:
 # pylint: disable=too-many-statements
 def run_cat_container_mixed(device: Device) -> None:
     """Run checks with mixed types."""
-    import pandas as pd
-
     try:
         is_cudf_cat = _lazy_load_cudf_is_cat()
     except ImportError:
@@ -134,7 +133,7 @@ def run_cat_container_mixed(device: Device) -> None:
 
     n_samples = int(2**10)
 
-    def check(Xy: DMatrix, X: pd.DataFrame) -> None:
+    def check(Xy: DMatrix, X: Any) -> None:
         cats = Xy.get_categories(export_to_arrow=True).to_arrow()
         assert cats is not None
         cats_di = dict(cats)
@@ -216,8 +215,9 @@ def run_cat_container_mixed(device: Device) -> None:
 
         # int type
         X, y = make_categorical(
-            n_samples, 16, 7, onehot=False, cat_dtype=np.int64, device=device
+            n_samples, 16, 7, onehot=False, cat_dtype=np.uint16, device=device
         )
+        assert X["0"].cat.categories.dtype == np.uint16
         Xy = DMatrixT(X, y, enable_categorical=True)
         check(Xy, X)
 
@@ -286,6 +286,7 @@ def run_cat_container_iter(device: Device) -> None:
             cat_dtype=np.int64,
             device=device,
         )
+        assert X_i["0"].cat.categories.dtype == np.int64
         X.append(X_i)
         y.append(y_i)
 
@@ -420,6 +421,44 @@ def run_cat_invalid(device: Device) -> None:
         )
 
 
+def run_cat_oov_in_range(device: Device) -> None:
+    """Test OOV categories whose sorted insertion point is inside the training set."""
+    Df, _ = get_df_impl(device)
+
+    def check(train_df: Any, pred_df: Any, y: np.ndarray) -> None:
+        for DMatrixT in (DMatrix, QuantileDMatrix):
+            Xy = DMatrixT(train_df, y, enable_categorical=True)
+            booster = train({"device": device}, Xy, num_boost_round=1)
+
+            with pytest.raises(
+                ValueError, match="Found a category not in the training"
+            ):
+                booster.inplace_predict(pred_df)
+
+            fmat = DMatrixT(pred_df, enable_categorical=True)
+            with pytest.raises(
+                ValueError, match="Found a category not in the training"
+            ):
+                booster.predict(fmat)
+
+    # "B2" is absent from training but sorts between "B" and "C".
+    train_df = Df({"cat": ["A", "B", "C", "A", "B", "B"], "x": [1, 2, 3, 4, 5, 6]})
+    train_df["cat"] = train_df["cat"].astype("category")
+    pred_df = Df({"cat": ["B2", "C"], "x": [2, 2]})
+    pred_df["cat"] = pred_df["cat"].astype("category")
+    check(train_df, pred_df, np.array([0, 1, 0, 1, 0, 1]))
+
+    # Numeric category 4 is absent from training but sorts between 3 and 5.
+
+    # XGBoost accepts only dense codes. In this test case, even though the categories
+    # are not contiguous, the code can still be dense.
+    train_df = Df({"cat": [1, 3, 5, 1, 3, 3], "x": [1, 2, 3, 4, 5, 6]})
+    train_df["cat"] = train_df["cat"].astype("category")
+    pred_df = Df({"cat": [4, 5], "x": [2, 2]})
+    pred_df["cat"] = pred_df["cat"].astype("category")
+    check(train_df, pred_df, np.array([0, 1, 0, 1, 0, 1]))
+
+
 def run_cat_thread_safety(device: Device) -> None:
     """Basic tests for thread safety."""
     X, y = make_categorical(2048, 16, 112, onehot=False, cat_ratio=0.5, device=device)
@@ -479,7 +518,8 @@ def _run_predt(
         pred_interactions=pred_interactions,
         pred_leaf=pred_leaf,
     )
-    assert_allclose(device, predt_0, predt_1)
+    atol = 1e-6 if pred_contribs or pred_interactions else 0
+    assert_allclose(device, predt_0, predt_1, atol=atol)
 
 
 def run_cat_shap(device: Device) -> None:
@@ -506,19 +546,19 @@ def run_cat_leaf(device: Device) -> None:
 
 # pylint: disable=too-many-locals
 @memory.cache
-def make_recoded(device: Device, *, n_features: int = 4096) -> Tuple:
+def make_recoded(device: Device, *, n_features: int = 16) -> Tuple:
     """Synthesize a test dataset with changed encoding."""
     Df, _ = get_df_impl(device)
 
     import pandas as pd
 
-    # Test large column numbers. XGBoost makes some specializations for slim datasets,
-    # make sure we cover all the cases.
+    # Keep the functional test matrix small. Prediction tests request 4096 columns
+    # explicitly to cover the GPU path that cannot stage rows in shared memory.
     n_samples = 1024
 
     # Same between old and new, with 0 ("a") and 1 ("b") exchanged their position.
-    old_cats = ["a", "b", "c", "d"]
-    new_cats = ["b", "a", "c", "d"]
+    old_cats = pd.Index(["a", "b", "c", "d"])
+    new_cats = pd.Index(["b", "a", "c", "d"])
     mapping = {0: 1, 1: 0}
 
     rng = np.random.default_rng(2025)
@@ -528,17 +568,16 @@ def make_recoded(device: Device, *, n_features: int = 4096) -> Tuple:
         low=0, high=4, size=(n_samples, n_features // 2), dtype=np.int32
     )
 
-    df = {}  # avoid fragmentation warning from pandas
+    df: dict[str, Any] = {}  # avoid fragmentation warning from pandas
     for c in range(n_features):
         if c % 2 == 0:
-            col = col_numeric[:, c // 2]
+            df[f"f{c}"] = col_numeric[:, c // 2]
         else:
             codes = col_categorical[:, c // 2]
-            col = pd.Categorical.from_codes(
+            df[f"f{c}"] = pd.Categorical.from_codes(
                 categories=old_cats,
                 codes=codes,
             )
-        df[f"f{c}"] = col
 
     enc = Df(df)
     y = rng.normal(size=n_samples)
@@ -566,8 +605,8 @@ def run_specified_cat(  # pylint: disable=too-many-locals
     import pandas as pd
 
     # Same between old and new, with 0 ("a") and 1 ("b") exchanged their position.
-    old_cats = ["a", "b", "c", "d"]
-    new_cats = ["b", "a", "c", "d"]
+    old_cats = pd.Index(["a", "b", "c", "d"])
+    new_cats = pd.Index(["b", "a", "c", "d"])
 
     col0 = np.arange(0, 9)
     col1 = pd.Categorical.from_codes(
@@ -652,41 +691,42 @@ def run_recode_dmatrix(device: Device) -> None:
     Df, _ = get_df_impl(device)
 
     # String index
-    old_cats = ["a", "b", "c", "d"]
-    new_cats = ["b", "a", "c", "d"]
+    old_cats = pd.Index(["café", "猫", "c", "🐍"])
+    new_cats = pd.Index(["猫", "café", "c", "🐍"])
 
     col0 = np.arange(0, 9)
     col1 = pd.Categorical.from_codes(
-        # b, b, c, d, a, c, c, d, a
+        # 猫, 猫, c, 🐍, café, c, c, 🐍, café
         categories=old_cats,
         codes=[1, 1, 2, 3, 0, 2, 2, 3, 0],
     )
     df = Df({"f0": col0, "f1": col1})
 
-    Xy = DMatrix(df, enable_categorical=True)
-    cats_0 = Xy.get_categories(export_to_arrow=True)
-    assert Xy.feature_types == ["int", "c"]
+    Xy_0 = DMatrix(df, enable_categorical=True)
+    cats_0 = Xy_0.get_categories(export_to_arrow=True)
+    assert Xy_0.feature_types == ["int", "c"]
 
     col1 = pd.Categorical.from_codes(
-        # b, b, c, d, a, c, c, d, a
+        # 猫, 猫, c, 🐍, café, c, c, 🐍, café
         categories=new_cats,
         codes=[0, 0, 2, 3, 1, 2, 2, 3, 1],
     )
     df = Df({"f0": col0, "f1": col1})
-    Xy = DMatrix(df, enable_categorical=True, feature_types=cats_0)
+    Xy_1 = DMatrix(df, enable_categorical=True, feature_types=cats_0)
     # feature_types is still correct
-    assert Xy.feature_names == ["f0", "f1"]
-    assert Xy.feature_types == ["int", "c"]
-    cats_1 = Xy.get_categories(export_to_arrow=True)
+    assert Xy_1.feature_names == ["f0", "f1"]
+    assert Xy_1.feature_types == ["int", "c"]
+    cats_1 = Xy_1.get_categories(export_to_arrow=True)
     assert cats_0.to_arrow() == cats_1.to_arrow()
+    assert predictor_equal(Xy_0, Xy_1)
 
     # Numeric index
-    col0 = pd.Categorical.from_codes(
-        categories=[5, 6, 7, 8],
+    cat_col = pd.Categorical.from_codes(
+        categories=pd.Index([5, 6, 7, 8]),
         codes=[0, 0, 2, 3, 1, 2, 2, 3, 1],
     )
     Df, _ = get_df_impl(device)
-    df = Df({"cat": col0})
+    df = Df({"cat": cat_col})
     for DMatrixT in (DMatrix, QuantileDMatrix):
         Xy = DMatrixT(df, enable_categorical=True)
         cats_0 = Xy.get_categories(export_to_arrow=True)
@@ -698,9 +738,9 @@ def run_recode_dmatrix(device: Device) -> None:
 
         assert cats_0.to_arrow() == cats_1.to_arrow()
 
-    # Recode
+    # Both matrix types use the same input; avoid loading the wide dataset twice.
+    enc, reenc, y, _, _ = make_recoded(device)
     for DMatrixT in (DMatrix, QuantileDMatrix):
-        enc, reenc, y, _, _ = make_recoded(device)
         Xy_0 = DMatrixT(enc, y, enable_categorical=True)
         cats_0 = Xy_0.get_categories(export_to_arrow=True)
 
@@ -754,16 +794,17 @@ def run_training_continuation(device: Device) -> None:
         eval_full = evals_result_2["Valid"]["rmse"]
         np.testing.assert_allclose(eval_full, eval_concat)
 
-        # Test inference
-        for a, b in itertools.product([enc, reenc], [enc, reenc]):
-            predt_0 = booster_1.inplace_predict(a)
-            predt_1 = booster_2.inplace_predict(b)
+        # Predict each encoding once per model, retaining every pairwise comparison.
+        # Repeated inplace_predict calls reconvert all 4096 dataframe columns.
+        predts_0 = [booster_1.inplace_predict(a) for a in (enc, reenc)]
+        predts_1 = [booster_2.inplace_predict(a) for a in (enc, reenc)]
+        for predt_0, predt_1 in itertools.product(predts_0, predts_1):
             assert_allclose(device, predt_0, predt_1, rtol=1e-5)
 
         # With DMatrix
-        for a, b in itertools.product([Xy_0, Xy_1], [Xy_0, Xy_1]):
-            predt_0 = booster_1.predict(a)
-            predt_1 = booster_2.predict(b)
+        predts_0 = [booster_1.predict(a) for a in (Xy_0, Xy_1)]
+        predts_1 = [booster_2.predict(a) for a in (Xy_0, Xy_1)]
+        for predt_0, predt_1 in itertools.product(predts_0, predts_1):
             assert_allclose(device, predt_0, predt_1, rtol=1e-5)
 
     for Train, Valid in itertools.product(
@@ -810,22 +851,34 @@ def run_update(device: Device) -> None:
     assert model_0 == model_1  # also compares the cat container inside
 
 
-def run_recode_dmatrix_predict(device: Device) -> None:
-    """Run prediction with re-coded DMatrix."""
-    enc, reenc, y, _, _ = make_recoded(device)
+def run_recode_dmatrix_predict(device: Device, *, n_features: int = 16) -> None:
+    """Run prediction with re-coded DMatrix and dataframe inputs."""
+    enc, reenc, y, col_numeric, col_categorical = make_recoded(
+        device, n_features=n_features
+    )
+
+    # Only the prediction matrix type varies; reuse the model and predictions.
+    Xy = DMatrix(enc, y, enable_categorical=True)
+    booster = train({"device": device}, Xy, num_boost_round=4)
+    cats_0 = booster.get_categories()
+    predt_0 = booster.predict(Xy)
+    # Cover both the categorical dataframe loader and the plain array loader at
+    # each width. The reordered dataframe must predict like the original encoding.
+    predt_3 = booster.inplace_predict(enc)
+    predt_4 = booster.inplace_predict(reenc)
+    array = np.empty(shape=enc.shape)
+    array[:, enc.dtypes == "category"] = col_categorical
+    array[:, enc.dtypes != "category"] = col_numeric
+    predt_5 = booster.inplace_predict(asarray(device, array))
+    for predt in (predt_3, predt_4, predt_5):
+        assert_allclose(device, predt_0, predt)
 
     for DMatrixT in (DMatrix, QuantileDMatrix):
-        Xy = DMatrix(enc, y, enable_categorical=True)
-        booster = train({"device": device}, Xy, num_boost_round=4)
-        cats_0 = booster.get_categories()
-
         Xy_1 = _make_dm(DMatrixT, Xy, reenc, y, feature_types=cats_0)
         Xy_2 = _make_dm(DMatrixT, Xy, reenc, y)
 
-        predt_0 = booster.predict(Xy)
         predt_1 = booster.predict(Xy_1)
         predt_2 = booster.predict(Xy_2)
-        predt_3 = booster.inplace_predict(enc)
 
-        for predt in (predt_1, predt_2, predt_3):
+        for predt in (predt_1, predt_2):
             assert_allclose(device, predt_0, predt)

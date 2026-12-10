@@ -43,11 +43,11 @@ xgboost(
   grow_policy = NULL,
   num_parallel_tree = NULL,
   multi_strategy = NULL,
+  multi_projection_ratio = NULL,
   base_score = NULL,
   seed_per_iteration = NULL,
   device = NULL,
   disable_default_eval_metric = NULL,
-  use_rmm = NULL,
   max_cached_hist_node = NULL,
   max_cat_to_onehot = NULL,
   max_cat_threshold = NULL,
@@ -61,6 +61,7 @@ xgboost(
   tweedie_variance_power = NULL,
   huber_slope = NULL,
   quantile_alpha = NULL,
+  expectile_alpha = NULL,
   aft_loss_distribution = NULL,
   ...
 )
@@ -137,11 +138,11 @@ Supported values are:
 \item \code{"reg:squaredlogerror"}: regression with squared log loss \eqn{\frac{1}{2}[log(pred + 1) - log(label + 1)]^2}.  All input labels are required to be greater than -1.  Also, see metric \code{rmsle} for possible issue  with this objective.
 \item \code{"reg:pseudohubererror"}: regression with Pseudo Huber loss, a twice differentiable alternative to absolute loss.
 \item \code{"reg:absoluteerror"}: Regression with L1 error. When tree model is used, leaf value is refreshed after tree construction. If used in distributed training, the leaf value is calculated as the mean value from all workers, which is not guaranteed to be optimal.
-\item \code{"reg:quantileerror"}: Quantile loss, also known as "pinball loss". See later sections for its parameter and \href{https://xgboost.readthedocs.io/en/latest/python/examples/quantile_regression.html#sphx-glr-python-examples-quantile-regression-py}{Quantile Regression} for a worked example.
+\item \code{"reg:quantileerror"}: Quantile loss, also known as "pinball loss". See later sections for its parameter and \href{https://xgboost.readthedocs.io/en/latest/python/examples/prediction_intervals.html#sphx-glr-python-examples-prediction-intervals-py}{Prediction Intervals} for a worked example.
+\item \code{"reg:expectileerror"}: Expectile loss. See later sections for its parameter.
 \item \code{"binary:logistic"}: logistic regression for binary classification, output probability
 \item \code{"binary:hinge"}: hinge loss for binary classification. This makes predictions of 0 or 1, rather than producing probabilities.
 \item \code{"count:poisson"}: Poisson regression for count data, output mean of Poisson distribution.
-\code{"max_delta_step"} is set to 0.7 by default in Poisson regression (used to safeguard optimization)
 \item \code{"survival:cox"}: Cox regression for right censored survival time data (negative values are considered right censored).
 
 Note that predictions are returned on the hazard ratio scale (i.e., as HR = exp(marginal_prediction) in the proportional hazard function \code{h(t) = h0(t) * HR}).
@@ -471,6 +472,14 @@ Version added: 2.0.0
 
 Note: This parameter is working-in-progress.}
 
+\item{multi_projection_ratio}{(for Tree Booster) (default = 1.0)
+Fraction of target-gradient dimensions retained by random projection for split search.
+Projection requires \code{multi_strategy = "multi_output_tree"} and \code{tree_method = "hist"}.
+
+range: \eqn{(0, 1]}
+
+Version added: 3.5.0}
+
 \item{base_score}{\itemize{
 \item The initial prediction score of all instances, global bias
 \item The parameter is automatically estimated for selected objectives before training. To
@@ -503,11 +512,6 @@ To get GPU support, the R package for XGBoost must be installed from source or f
 \item{disable_default_eval_metric}{(default= \code{FALSE})
 Flag to disable default metric. Set to 1 or \code{TRUE} to disable.}
 
-\item{use_rmm}{Whether to use RAPIDS Memory Manager (RMM) to allocate cache GPU
-memory. The primary memory is always allocated on the RMM pool when XGBoost is built
-(compiled) with the RMM plugin enabled. Valid values are \code{TRUE} and \code{FALSE}. See
-\href{https://xgboost.readthedocs.io/en/latest/python/rmm-examples/index.html}{Using XGBoost with RAPIDS Memory Manager (RMM) plugin} for details.}
-
 \item{max_cached_hist_node}{(for Non-Exact Tree Methods) (default = 65536)
 Maximum number of cached nodes for histogram. This can be used with the \code{"hist"} and the
 \code{"approx"} tree methods.
@@ -516,12 +520,15 @@ Version added: 2.0.0
 \itemize{
 \item For most of the cases this parameter should not be set except for growing deep
 trees. After 3.0, this parameter affects GPU algorithms as well.
+\item For vector-leaf models with many targets, consider \code{multi_projection_ratio} to reduce
+histogram memory use.
 }}
 
-\item{max_cat_to_onehot}{(for Non-Exact Tree Methods)
-A threshold for deciding whether XGBoost should use one-hot encoding based split for
-categorical data.  When number of categories is lesser than the threshold then one-hot
-encoding is chosen, otherwise the categories will be partitioned into children nodes.
+\item{max_cat_to_onehot}{(for Non-Exact Tree Methods) (default = \code{2^32 - 1})
+Features with fewer categories than this threshold use one-hot encoding based splits;
+otherwise, partition-based splits are used.
+Since 3.5.0, all categorical features use one-hot encoding based splits by default. Set this
+parameter to \code{1} to use partitioning, or \code{4} to restore the previous default behavior.
 
 Version added: 1.6.0}
 
@@ -586,7 +593,7 @@ The number of top features to select in \code{greedy} and \code{thrifty} feature
 \item{tweedie_variance_power}{(for Tweedie Regression (\code{"objective=reg:tweedie"})) (default=1.5)
 \itemize{
 \item Parameter that controls the variance of the Tweedie distribution \code{var(y) ~ E(y)^tweedie_variance_power}
-\item range: \eqn{(1,2)}
+\item range: \eqn{[1,2)}
 \item Set closer to 2 to shift towards a gamma distribution
 \item Set closer to 1 to shift towards a Poisson distribution.
 }}
@@ -598,6 +605,9 @@ A parameter used for Pseudo-Huber loss to define the \eqn{\delta} term.}
 A scalar or a list of targeted quantiles (passed as a numeric vector).
 
 Version added: 2.0.0}
+
+\item{expectile_alpha}{(for using Expectile Loss (\code{"reg:expectileerror"}))
+A scalar or a list of targeted expectiles (passed as a numeric vector).}
 
 \item{aft_loss_distribution}{(when using AFT Survival Loss (\code{"survival:aft"}) and Negative Log Likelihood of AFT metric (\code{"aft-nloglik"}))
 Probability Density Function, \code{"normal"}, \code{"logistic"}, or \code{"extreme"}.}

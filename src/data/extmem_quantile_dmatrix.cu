@@ -1,5 +1,5 @@
 /**
- * Copyright 2024-2025, XGBoost Contributors
+ * Copyright 2024-2026, XGBoost Contributors
  *
  * The @ref ExtMemQuantileDMatrix for GPU prefetches 2 pages by default and can optionally
  * cache page in the device memory for the validation DMatrix. In addition, it can
@@ -41,7 +41,7 @@ void ExtMemQuantileDMatrix::InitFromCUDA(
     Context const *ctx,
     std::shared_ptr<DataIterProxy<DataIterResetCallback, XGDMatrixCallbackNext>> iter,
     DMatrixHandle proxy_handle, BatchParam const &p, std::shared_ptr<DMatrix> ref,
-    std::int64_t max_quantile_blocks, ExtMemConfig const &config) {
+    ExtMemConfig const &config) {
   xgboost_NVTX_FN_RANGE();
 
   // A handle passed to external iterator.
@@ -51,10 +51,9 @@ void ExtMemQuantileDMatrix::InitFromCUDA(
   /**
    * Generate quantiles
    */
-  auto cuts = std::make_shared<common::HistogramCuts>();
+  auto cuts = std::make_shared<common::HistogramCuts>(0);
   ExternalDataInfo ext_info;
-  cuda_impl::MakeSketches(ctx, iter.get(), proxy, ref, p, config.missing, cuts, this->info_,
-                          max_quantile_blocks, &ext_info);
+  cuda_impl::MakeSketches(ctx, iter.get(), proxy, ref, p, config.missing, cuts, &ext_info);
   ext_info.SetInfo(ctx, true, &this->info_);
 
   /**
@@ -62,8 +61,11 @@ void ExtMemQuantileDMatrix::InitFromCUDA(
    */
   auto is_validation = (ref != nullptr);
   auto cinfo = EllpackCacheInfo{p, config};
-  CalcCacheMapping(ctx, this->info_.IsDense(), cuts, config.min_cache_page_bytes, ext_info,
-                   is_validation, &cinfo);
+  // Disk caches don't concatenate pages.
+  auto min_cache_page_bytes =
+      on_host_ ? config.min_cache_page_bytes : ::xgboost::cuda_impl::MatchingPageBytes();
+  CalcCacheMapping(ctx, this->info_.IsDense(), cuts, min_cache_page_bytes, ext_info, is_validation,
+                   &cinfo);
   CHECK_EQ(cinfo.cache_mapping.size(), ext_info.n_batches);
   CHECK_GE(cinfo.cache_host_ratio, 0.0);
   CHECK_LE(cinfo.cache_host_ratio, 1.0);
@@ -100,12 +102,15 @@ void ExtMemQuantileDMatrix::InitFromCUDA(
   CHECK_EQ(batch_cnt, ext_info.n_batches);
   CHECK_EQ(n_total_samples, ext_info.accumulated_rows);
 
-  if (this->on_host_) {
-    CHECK_EQ(this->cache_info_.at(id)->Size(), n_batches);
-  } else {
-    CHECK_EQ(this->cache_info_.at(id)->Size(), ext_info.n_batches);
-  }
   this->n_batches_ = this->cache_info_.at(id)->Size();
+  if (this->on_host_) {
+    CHECK_EQ(this->n_batches_, n_batches);
+    this->batch_ptr_ = ext_info.CalcBatchPtr(cinfo.buffer_rows);
+    CHECK_EQ(this->n_batches_, this->batch_ptr_.size() - 1);
+  } else {
+    CHECK_EQ(this->n_batches_, ext_info.n_batches);
+    this->batch_ptr_ = ext_info.base_rowids;
+  }
   if (cuts->HasCategorical()) {
     CHECK(!this->info_.feature_types.Empty());
   }
@@ -113,9 +118,8 @@ void ExtMemQuantileDMatrix::InitFromCUDA(
 }
 
 [[nodiscard]] BatchSet<EllpackPage> ExtMemQuantileDMatrix::GetEllpackPageImpl() {
-  auto batch_set =
-      std::visit([this](auto &&ptr) { return BatchSet{BatchIterator<EllpackPage>{ptr}}; },
-                 this->ellpack_page_source_);
+  auto batch_set = std::visit([](auto &&ptr) { return BatchSet{BatchIterator<EllpackPage>{ptr}}; },
+                              this->ellpack_page_source_);
   return batch_set;
 }
 
@@ -127,7 +131,7 @@ BatchSet<EllpackPage> ExtMemQuantileDMatrix::GetEllpackBatches(Context const *,
   }
 
   std::visit(
-      [this, param](auto &&ptr) {
+      [param](auto &&ptr) {
         CHECK(ptr)
             << "The `ExtMemQuantileDMatrix` is initialized using CPU data, cannot be used for GPU.";
         ptr->Reset(param);

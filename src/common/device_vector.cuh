@@ -8,12 +8,17 @@
 
 #if defined(XGBOOST_USE_RMM) && XGBOOST_USE_RMM == 1
 
+#include <cuda/stream>                          // for cuda::stream_ref
+#include <rmm/version_config.hpp>               // for RMM_VERSION_MAJOR, RMM_VERSION_MINOR
+
+// TODO(hcho3): Remove this guard once we require Rapids 26.10+
+#if (RMM_VERSION_MAJOR == 26 && RMM_VERSION_MINOR <= 8) || RMM_VERSION_MAJOR < 26
 #include <rmm/cuda_stream_view.hpp>             // for cuda_stream_view
+#endif  // (RMM_VERSION_MAJOR == 26 && RMM_VERSION_MINOR <= 8) || RMM_VERSION_MAJOR < 26
+
 #include <rmm/mr/thrust_allocator_adaptor.hpp>  // for thrust_allocator
 
 #else
-
-#include "xgboost/windefs.h"  // for xgboost_IS_WIN
 
 #endif  // defined(XGBOOST_USE_RMM) && XGBOOST_USE_RMM == 1
 
@@ -30,6 +35,15 @@
 #include <atomic>                  // for atomic, memory_order
 #include <cstddef>                 // for size_t
 #include <cstdint>                 // for int64_t
+#if defined(XGBOOST_USE_CUDA)
+#include <cub/version.cuh>         // for CUB_VERSION
+#if CUB_VERSION >= 300200
+#include <cuda/memory_pool>        // for device_memory_pool
+#else  // CUB_VERSION >= 300200
+#include <cub/util_allocator.cuh>  // for CachingDeviceAllocator
+#endif  // CUB_VERSION >= 300200
+#include <cub/util_device.cuh>     // for CurrentDevice
+#endif  // defined(XGBOOST_USE_CUDA)
 #include <functional>              // for function
 #include <memory>                  // for unique_ptr
 
@@ -124,6 +138,16 @@ inline detail::MemoryLogger &GlobalMemoryLogger() {
 
 
 void ThrowOOMError(std::string const &err, std::size_t bytes);
+
+#if CUB_VERSION >= 300200
+/**
+ * @brief Memory pool for the current device, shared by all caching allocators.
+ *
+ * Defined outside of the allocator template so that every element type uses the same pool.
+ * Drivers can limit the number of memory pools a process may create.
+ */
+cuda::device_memory_pool &GlobalCachingPool();
+#endif  // CUB_VERSION >= 300200
 
 struct GrowOnlyPinnedMemoryImpl {
   void *temp_storage{nullptr};
@@ -235,12 +259,13 @@ class GrowOnlyVirtualMemVec {
     safe_cu(this->cu_.cuMemCreate(&alloc_handle, padded_size, &this->prop_, 0));
     return alloc_handle;
   }
-  void Reserve(std::size_t new_size);
+  void Reserve(std::size_t new_size, xgboost::curt::StreamRef stream);
 
  public:
   explicit GrowOnlyVirtualMemVec(CUmemLocationType type);
 
-  void GrowTo(std::size_t n_bytes) {
+  void GrowTo(std::size_t n_bytes,
+              xgboost::curt::StreamRef stream = xgboost::curt::DefaultStream()) {
     auto alloc_size = this->PhyCapacity();
     if (n_bytes <= alloc_size) {
       return;
@@ -248,7 +273,7 @@ class GrowOnlyVirtualMemVec {
 
     std::size_t delta = n_bytes - alloc_size;
     auto const padded_delta = RoundUp(delta, this->granularity_);
-    this->Reserve(alloc_size + padded_delta);
+    this->Reserve(alloc_size + padded_delta, stream);
 
     this->handles_.emplace_back(
         std::unique_ptr<PhyAddrHandle, std::function<void(PhyAddrHandle *)>>{
@@ -305,10 +330,9 @@ class ThrustAllocMrAdapter : public rmm::mr::thrust_allocator<T> {
     using other = ThrustAllocMrAdapter<U>;  // NOLINT(readability-identifier-naming)
   };
 
-
   ThrustAllocMrAdapter()
       : rmm::mr::thrust_allocator<T>{
-            rmm::cuda_stream_view{cudaStream_t{xgboost::curt::DefaultStream()}}} {};
+            cuda::stream_ref{cudaStream_t{xgboost::curt::DefaultStream()}}} {};
 };
 
 template <typename T>
@@ -322,23 +346,15 @@ using XGBBaseDeviceAllocator = ThrustAllocMrAdapter<T>;
  */
 template <typename T>
 class XGBAsyncPoolAllocator : public thrust::device_malloc_allocator<T> {
-#if !defined(xgboost_IS_WIN)
-  // MSVC/NVCC optimizes this variable away, as a result, we disable the async pool
-  // entirely on Windows.
   std::int32_t use_async_pool_;
-#endif
 
  public:
   using Super = thrust::device_malloc_allocator<T>;
   using pointer = typename Super::pointer;      // NOLINT(readability-identifier-naming)
   using size_type = typename Super::size_type;  // NOLINT(readability-identifier-naming)
 
-#if defined(xgboost_IS_WIN)
-  XGBAsyncPoolAllocator() = default;
-#else
   XGBAsyncPoolAllocator()
       : use_async_pool_{::xgboost::GlobalConfigThreadLocalStore::Get()->use_cuda_async_pool} {}
-#endif
 
   template <typename U>
   struct rebind {                            // NOLINT(readability-identifier-naming)
@@ -346,9 +362,6 @@ class XGBAsyncPoolAllocator : public thrust::device_malloc_allocator<T> {
   };
 
   pointer allocate(std::size_t n) {  // NOLINT
-#if defined(xgboost_IS_WIN)
-    return Super::allocate(n);
-#else
     if (!this->use_async_pool_) {
       return Super::allocate(n);
     }
@@ -357,26 +370,19 @@ class XGBAsyncPoolAllocator : public thrust::device_malloc_allocator<T> {
     auto n_bytes = xgboost::common::SizeBytes<T>(n);
     safe_cuda(cudaMallocAsync(&raw_ptr, n_bytes, xgboost::curt::DefaultStream()));
     return thrust::device_pointer_cast(raw_ptr);
-#endif
   }
 
   void deallocate(pointer ptr, std::size_t n) {  // NOLINT
-#if defined(xgboost_IS_WIN)
-    return Super::deallocate(ptr, n);
-#else
     if (!this->use_async_pool_) {
       return Super::deallocate(ptr, n);
     }
 
     safe_cuda(cudaFreeAsync(thrust::raw_pointer_cast(ptr), xgboost::curt::DefaultStream()));
-#endif
   }
 
   // Used for tests.
   void SetAsync(bool use_async_pool) {
-#if !defined(xgboost_IS_WIN)
     this->use_async_pool_ = use_async_pool;
-#endif
   }
 };
 
@@ -423,7 +429,7 @@ struct XGBDefaultDeviceAllocatorImpl : public XGBBaseDeviceAllocator<T> {
 };
 
 /**
- * @brief Caching memory allocator, uses cub::CachingDeviceAllocator as a back-end, unless
+ * @brief Caching memory allocator, uses a device memory pool as a back-end, unless
  *        RMM pool allocator is enabled. Does not initialise memory on construction.
  */
 template <class T>
@@ -436,6 +442,9 @@ struct XGBCachingDeviceAllocatorImpl : public XGBBaseDeviceAllocator<T> {
     using other = XGBCachingDeviceAllocatorImpl<U>;  // NOLINT
   };
 
+#if CUB_VERSION >= 300200
+  static cuda::device_memory_pool &GetGlobalCachingAllocator() { return GlobalCachingPool(); }
+#else  // CUB_VERSION >= 300200
   static cub::CachingDeviceAllocator &GetGlobalCachingAllocator() {
     // Configure allocator with maximum cached bin size of ~1GB and no limit on
     // maximum cached bytes
@@ -443,10 +452,20 @@ struct XGBCachingDeviceAllocatorImpl : public XGBBaseDeviceAllocator<T> {
         std::make_unique<cub::CachingDeviceAllocator>(2, 9, 29)};
     return *allocator;
   }
+#endif  // CUB_VERSION >= 300200
 
   pointer allocate(std::size_t n) {  // NOLINT
     pointer thrust_ptr;
-    if (use_cub_allocator_) {
+    if (use_caching_allocator_) {
+#if CUB_VERSION >= 300200
+      try {
+        auto *raw_ptr = static_cast<T *>(GetGlobalCachingAllocator().allocate(
+            cuda::stream_ref{cudaStream_t{xgboost::curt::DefaultStream()}}, n * sizeof(T)));
+        thrust_ptr = thrust::device_pointer_cast(raw_ptr);
+      } catch (const std::exception &e) {
+        detail::ThrowOOMError(e.what(), n * sizeof(T));
+      }
+#else  // CUB_VERSION >= 300200
       T *raw_ptr{nullptr};
       // NOLINTBEGIN(clang-analyzer-unix.BlockInCriticalSection)
       auto errc = GetGlobalCachingAllocator().DeviceAllocate(reinterpret_cast<void **>(&raw_ptr),
@@ -456,6 +475,7 @@ struct XGBCachingDeviceAllocatorImpl : public XGBBaseDeviceAllocator<T> {
         detail::ThrowOOMError("Caching allocator", n * sizeof(T));
       }
       thrust_ptr = thrust::device_pointer_cast(raw_ptr);
+#endif  // CUB_VERSION >= 300200
     } else {
       try {
         thrust_ptr = SuperT::allocate(n);
@@ -469,8 +489,14 @@ struct XGBCachingDeviceAllocatorImpl : public XGBBaseDeviceAllocator<T> {
   }
 
   void deallocate(pointer ptr, std::size_t n) {  // NOLINT
-    if (use_cub_allocator_) {
+    if (use_caching_allocator_) {
+#if CUB_VERSION >= 300200
+      GetGlobalCachingAllocator().deallocate(
+          cuda::stream_ref{cudaStream_t{xgboost::curt::DefaultStream()}},
+          thrust::raw_pointer_cast(ptr), n * sizeof(T));
+#else  // CUB_VERSION >= 300200
       GetGlobalCachingAllocator().DeviceFree(thrust::raw_pointer_cast(ptr));
+#endif  // CUB_VERSION >= 300200
     } else {
       SuperT::deallocate(ptr, n);
     }
@@ -479,13 +505,13 @@ struct XGBCachingDeviceAllocatorImpl : public XGBBaseDeviceAllocator<T> {
 
   XGBCachingDeviceAllocatorImpl()
       : SuperT{},
-        use_cub_allocator_{!(xgboost::GlobalConfigThreadLocalStore::Get()->use_rmm ||
-                             xgboost::GlobalConfigThreadLocalStore::Get()->use_cuda_async_pool)} {}
+        use_caching_allocator_{!(xgboost::GlobalConfigThreadLocalStore::Get()->use_rmm ||
+                                 xgboost::GlobalConfigThreadLocalStore::Get()->use_cuda_async_pool)} {}
 
   XGBOOST_DEVICE void construct(T *) {}  // NOLINT
 
  private:
-  bool use_cub_allocator_;
+  bool use_caching_allocator_;
 };
 }  // namespace detail
 
@@ -634,6 +660,9 @@ class DeviceUVectorImpl {
  public:
   DeviceUVectorImpl() = default;
   explicit DeviceUVectorImpl(std::size_t n) { this->resize(n); }
+  explicit DeviceUVectorImpl(std::size_t n, T v, ::xgboost::curt::StreamRef stream) {
+    this->resize(n, v, stream);
+  }
   DeviceUVectorImpl(DeviceUVectorImpl const &that) = delete;
   DeviceUVectorImpl &operator=(DeviceUVectorImpl const &that) = delete;
   DeviceUVectorImpl(DeviceUVectorImpl &&that) = default;
@@ -642,7 +671,8 @@ class DeviceUVectorImpl {
   [[nodiscard]] std::size_t Capacity() const { return this->capacity_; }
 
   // Resize without init.
-  void resize(std::size_t n) {  // NOLINT
+  void resize(std::size_t n,  // NOLINT
+              ::xgboost::curt::StreamRef stream = ::xgboost::curt::DefaultStream()) {
     using ::xgboost::common::SizeBytes;
 
     if (n <= this->Capacity()) {
@@ -661,9 +691,8 @@ class DeviceUVectorImpl {
                             }};
     CHECK(new_ptr.get());
 
-    auto s = ::xgboost::curt::DefaultStream();
     safe_cuda(cudaMemcpyAsync(new_ptr.get(), this->data(), SizeBytes<T>(this->size()),
-                              cudaMemcpyDefault, s));
+                              cudaMemcpyDefault, stream));
     this->size_ = n;
     this->capacity_ = n;
 
@@ -672,15 +701,16 @@ class DeviceUVectorImpl {
     // std::swap(this->data_, new_ptr);
   }
   // Resize with init
-  void resize(std::size_t n, T const &v) {  // NOLINT
+  void resize(std::size_t n, T const &v,  // NOLINT
+              ::xgboost::curt::StreamRef stream = ::xgboost::curt::DefaultStream()) {
     auto orig = this->size();
-    this->resize(n);
+    this->resize(n, stream);
     if (orig < n) {
 #if defined(XGBOOST_USE_HIP)
-      auto exec = thrust::hip::par_nosync.on(::xgboost::curt::DefaultStream());
-#elif defined(XGBOOST_USE_CUDA)
-      auto exec = thrust::cuda::par_nosync.on(::xgboost::curt::DefaultStream());
-#endif
+      auto exec = thrust::hip::par_nosync.on(stream);
+#else
+      auto exec = thrust::cuda::par_nosync.on(stream);
+#endif  // defined(XGBOOST_USE_HIP)
       thrust::fill(exec, this->begin() + orig, this->end(), v);
     }
   }

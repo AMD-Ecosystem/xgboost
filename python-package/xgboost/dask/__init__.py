@@ -1,6 +1,7 @@
 # pylint: disable=too-many-arguments, too-many-locals
 # pylint: disable=missing-class-docstring
 # pylint: disable=too-many-lines
+# pylint: disable=duplicate-code
 """
 Dask extensions for distributed training
 ----------------------------------------
@@ -15,14 +16,13 @@ inherited from single-node Scikit-Learn interface.
 The implementation is heavily influenced by dask_xgboost:
 https://github.com/dask/dask-xgboost
 
-Optional dask configuration
-===========================
+Collective configuration
+========================
 
 - **coll_cfg**:
-    Specify the scheduler address along with communicator configurations. This can be
-    used as a replacement of the existing global Dask configuration
-    `xgboost.scheduler_address` (see below). See :ref:`tracker-ip` for more info. The
-    `tracker_host_ip` should specify the IP address of the Dask scheduler node.
+    Specify the tracker address along with communicator configurations. See
+    :ref:`tracker-ip` for more info. The `tracker_host_ip` should specify the IP address
+    of the Dask scheduler node.
 
   .. versionadded:: 3.0.0
 
@@ -38,18 +38,6 @@ Optional dask configuration
     clf = dxgb.DaskXGBClassifier(coll_cfg=coll_cfg)
     # or
     dxgb.train(client, {}, Xy, num_boost_round=10, coll_cfg=coll_cfg)
-
-- **xgboost.scheduler_address**: Specify the scheduler address
-
-  .. versionadded:: 1.6.0
-
-  .. deprecated:: 3.0.0
-
-  .. code-block:: python
-
-      dask.config.set({"xgboost.scheduler_address": "192.0.0.100"})
-      # We can also specify the port.
-      dask.config.set({"xgboost.scheduler_address": "192.0.0.100:12345"})
 
 """
 
@@ -68,6 +56,7 @@ from typing import (
     List,
     Optional,
     ParamSpec,
+    Self,
     Sequence,
     Set,
     Tuple,
@@ -94,12 +83,12 @@ from ..callback import TrainingCallback
 from ..collective import Config as CollConfig
 from ..collective import _Args as CollArgs
 from ..collective import _ArgVals as CollArgsVals
-from ..compat import _is_cudf_df, _is_cudf_ser, _is_cupy_alike
+from ..compat import _is_cudf_df, _is_cudf_ser, _is_cupy_alike, import_cudf
 from ..core import (
     Booster,
+    CustomObj,
     DMatrix,
     Metric,
-    PlainObj,
     XGBoostError,
     _check_distributed_params,
     _deprecate_positional_args,
@@ -107,22 +96,23 @@ from ..core import (
 )
 from ..sklearn import (
     XGBClassifier,
-    XGBClassifierBase,
+    XGBClassifierMixIn,
     XGBModel,
     XGBRanker,
     XGBRankerMixIn,
-    XGBRegressorBase,
+    XGBRegressorMixIn,
     _can_use_qdm,
     _check_rf_callback,
     _cls_predict_proba,
     _objective_decorator,
+    _warn_rf_deprecated,
     _wrap_evaluation_matrices,
     xgboost_model_doc,
 )
 from ..tracker import RabitTracker
 from ..training import train as worker_train
 from .data import _get_dmatrices, no_group_split
-from .utils import _DASK_2024_12_1, _DASK_2025_3_0, get_address_from_user, get_n_threads
+from .utils import _DASK_2024_12_1, _DASK_2025_3_0, get_n_threads
 
 _DaskCollection: TypeAlias = Union[da.Array, dd.DataFrame, dd.Series]
 _DataT: TypeAlias = Union[da.Array, dd.DataFrame]  # do not use series as predictor
@@ -309,7 +299,7 @@ class DaskDMatrix:
         label_lower_bound: Optional[_DaskCollection] = None,
         label_upper_bound: Optional[_DaskCollection] = None,
         feature_weights: Optional[_DaskCollection] = None,
-        enable_categorical: bool = False,
+        enable_categorical: bool = True,
     ) -> None:
         client = _get_client(client)
 
@@ -473,8 +463,10 @@ class DaskDMatrix:
 
         self.worker_map = worker_map
 
-        if feature_weights is None:
-            self.feature_weights = None
+        if feature_weights is None or not dask.is_dask_collection(feature_weights):
+            # The sklearn estimators take the feature weights as an array-like
+            # parameter, there's nothing to compute.
+            self.feature_weights = feature_weights
         else:
             self.feature_weights = await client.compute(feature_weights).result()
 
@@ -606,7 +598,7 @@ class DaskQuantileDMatrix(DaskDMatrix):
         label_lower_bound: Optional[_DaskCollection] = None,
         label_upper_bound: Optional[_DaskCollection] = None,
         feature_weights: Optional[_DaskCollection] = None,
-        enable_categorical: bool = False,
+        enable_categorical: bool = True,
         max_quantile_batches: Optional[int] = None,
     ) -> None:
         super().__init__(
@@ -643,21 +635,18 @@ class DaskQuantileDMatrix(DaskDMatrix):
 async def _get_rabit_args(
     client: "distributed.Client",
     n_workers: int,
-    dconfig: Optional[Dict[str, Any]] = None,
     coll_cfg: Optional[CollConfig] = None,
 ) -> Dict[str, Union[str, int]]:
     """Get rabit context arguments from data distribution in DaskDMatrix."""
     # There are 3 possible different addresses:
-    # 1. Provided by user via dask.config
+    # 1. Provided by user via coll_cfg
     # 2. Guessed by xgboost `get_host_ip` function
     # 3. From dask scheduler
     # We try 1 and 3 if 1 is available, otherwise 2 and 3.
 
-    # See if user config is available
     coll_cfg = CollConfig() if coll_cfg is None else coll_cfg
-    host_ip: Optional[str] = None
-    port: int = 0
-    host_ip, port = get_address_from_user(dconfig, coll_cfg)
+    host_ip = coll_cfg.tracker_host_ip
+    port = 0 if coll_cfg.tracker_port is None else coll_cfg.tracker_port
 
     if host_ip is not None:
         user_addr = (host_ip, port)
@@ -679,10 +668,6 @@ async def _get_rabit_args(
     env = coll_cfg.get_comm_config(env)
     assert env is not None
     return env
-
-
-def _get_dask_config() -> Optional[Dict[str, Any]]:
-    return dask.config.get("xgboost", default=None)
 
 
 # train and predict methods are supposed to be "functional", which meets the
@@ -721,12 +706,11 @@ async def _train_async(
     *,
     client: "distributed.Client",
     global_config: Dict[str, Any],
-    dconfig: Optional[Dict[str, Any]],
     params: Dict[str, Any],
     dtrain: DaskDMatrix,
     num_boost_round: int,
     evals: Optional[Sequence[Tuple[DaskDMatrix, str]]],
-    obj: Optional[PlainObj],
+    obj: Optional[CustomObj],
     early_stopping_rounds: Optional[int],
     verbose_eval: Union[int, bool],
     xgb_model: Optional[Booster],
@@ -736,9 +720,7 @@ async def _train_async(
 ) -> Optional[TrainReturnT]:
     workers = _get_workers_from_data(dtrain, evals)
     await _check_workers_are_alive(workers, client)
-    coll_args = await _get_rabit_args(
-        client, len(workers), dconfig=dconfig, coll_cfg=coll_cfg
-    )
+    coll_args = await _get_rabit_args(client, len(workers), coll_cfg=coll_cfg)
     _check_distributed_params(params)
 
     # This function name is displayed in the Dask dashboard task status, let's make it
@@ -759,6 +741,9 @@ async def _train_async(
 
         local_history: TrainingCallback.EvalsLog = {}
         global_config.update({"nthread": n_threads})
+
+        if coll_cfg is not None:
+            coll_args = coll_cfg.update_worker_args(coll_args)
 
         with CommunicatorContext(**coll_args), config.config_context(**global_config):
             Xy, evals = _get_dmatrices(
@@ -831,7 +816,7 @@ def train(  # pylint: disable=unused-argument
     num_boost_round: int = 10,
     *,
     evals: Optional[Sequence[Tuple[DaskDMatrix, str]]] = None,
-    obj: Optional[PlainObj] = None,
+    obj: Optional[CustomObj] = None,
     early_stopping_rounds: Optional[int] = None,
     xgb_model: Optional[Booster] = None,
     verbose_eval: Union[int, bool] = True,
@@ -876,7 +861,6 @@ def train(  # pylint: disable=unused-argument
     return client.sync(
         _train_async,
         global_config=config.get_config(),
-        dconfig=_get_dask_config(),
         **locals(),
     )
 
@@ -896,7 +880,7 @@ def _maybe_dataframe(
         # is dataframe.
         index = getattr(data, "index", None)
         if _is_cudf_df(data):
-            import cudf
+            cudf = import_cudf()
 
             if prediction.size == 0:
                 return cudf.DataFrame({}, columns=columns, dtype=numpy.float32)
@@ -976,16 +960,14 @@ async def _direct_predict_impl(  # pylint: disable=too-many-branches
                 new_axis = list(range(len(output_shape) - 2))
             else:
                 new_axis = [i + 2 for i in range(len(output_shape) - 2)]
-        if len(output_shape) == 2:
-            # Somehow dask fail to infer output shape change for 2-dim prediction, and
-            #  `chunks = (None, output_shape[1])` doesn't work due to None is not
-            #  supported in map_blocks.
-
-            # data must be an array here as dataframe + 2-dim output predict will return
-            # a dataframe instead.
-            chunks: Optional[List[Tuple]] = list(data.chunks)
-            assert isinstance(chunks, list)
-            chunks[1] = (output_shape[1],)
+        if len(output_shape) >= 2:
+            # Dask cannot infer changed or newly introduced output dimensions.
+            # `None` is not supported for chunks in map_blocks, so use the inferred
+            # prediction shape for every non-row dimension.
+            assert isinstance(data, da.Array)
+            output_chunks: List[Tuple] = [data.chunks[0]]
+            output_chunks.extend((size,) for size in output_shape[1:])
+            chunks: Optional[List[Tuple]] = output_chunks
         else:
             chunks = None
         predictions = da.map_blocks(
@@ -1423,7 +1405,7 @@ def _set_worker_client(
         model.client = client
         yield model
     finally:
-        model.client = None  # type: ignore
+        model.client = None  # type: ignore[assignment]
 
 
 class DaskScikitLearnBase(XGBModel):
@@ -1581,7 +1563,7 @@ class DaskScikitLearnBase(XGBModel):
 @xgboost_model_doc(
     """Implementation of the Scikit-Learn API for XGBoost.""", ["estimators", "model"]
 )
-class DaskXGBRegressor(XGBRegressorBase, DaskScikitLearnBase):
+class DaskXGBRegressor(XGBRegressorMixIn, DaskScikitLearnBase):
     """dummy doc string to workaround pylint, replaced by the decorator."""
 
     async def _fit_async(
@@ -1596,12 +1578,9 @@ class DaskXGBRegressor(XGBRegressorBase, DaskScikitLearnBase):
         base_margin_eval_set: Optional[Sequence[_DaskCollection]],
         verbose: Union[int, bool],
         xgb_model: Optional[Union[Booster, XGBModel]],
-        feature_weights: Optional[_DaskCollection],
-    ) -> _DaskCollection:
+    ) -> Self:
         params = self.get_xgb_params()
-        model, metric, params, feature_weights = self._configure_fit(
-            xgb_model, params, feature_weights
-        )
+        model, metric, params = self._configure_fit(xgb_model, params)
 
         dtrain, evals = await _async_wrap_evaluation_matrices(
             client=self.client,
@@ -1614,7 +1593,7 @@ class DaskXGBRegressor(XGBRegressorBase, DaskScikitLearnBase):
             qid=None,
             sample_weight=sample_weight,
             base_margin=base_margin,
-            feature_weights=feature_weights,
+            feature_weights=self.feature_weights,
             eval_set=eval_set,
             sample_weight_eval_set=sample_weight_eval_set,
             base_margin_eval_set=base_margin_eval_set,
@@ -1626,7 +1605,7 @@ class DaskXGBRegressor(XGBRegressorBase, DaskScikitLearnBase):
         )
 
         if callable(self.objective):
-            obj: Optional[Callable] = _objective_decorator(self.objective)
+            obj: Optional[CustomObj] = _objective_decorator(self.objective)
         else:
             obj = None
         results = await self.client.sync(
@@ -1634,7 +1613,6 @@ class DaskXGBRegressor(XGBRegressorBase, DaskScikitLearnBase):
             asynchronous=True,
             client=self.client,
             global_config=config.get_config(),
-            dconfig=_get_dask_config(),
             params=params,
             dtrain=dtrain,
             num_boost_round=self.get_num_boosting_rounds(),
@@ -1665,7 +1643,6 @@ class DaskXGBRegressor(XGBRegressorBase, DaskScikitLearnBase):
         xgb_model: Optional[Union[Booster, str, XGBModel]] = None,
         sample_weight_eval_set: Optional[Sequence[_DaskCollection]] = None,
         base_margin_eval_set: Optional[Sequence[_DaskCollection]] = None,
-        feature_weights: Optional[_DaskCollection] = None,
     ) -> "DaskXGBRegressor":
         args = {k: v for k, v in locals().items() if k not in ("self", "__class__")}
         return self._client_sync(self._fit_async, **args)
@@ -1675,7 +1652,7 @@ class DaskXGBRegressor(XGBRegressorBase, DaskScikitLearnBase):
     "Implementation of the scikit-learn API for XGBoost classification.",
     ["estimators", "model"],
 )
-class DaskXGBClassifier(XGBClassifierBase, DaskScikitLearnBase):
+class DaskXGBClassifier(XGBClassifierMixIn, DaskScikitLearnBase):
     # pylint: disable=missing-class-docstring
     async def _fit_async(
         self,
@@ -1689,12 +1666,9 @@ class DaskXGBClassifier(XGBClassifierBase, DaskScikitLearnBase):
         base_margin_eval_set: Optional[Sequence[_DaskCollection]],
         verbose: Union[int, bool],
         xgb_model: Optional[Union[Booster, XGBModel]],
-        feature_weights: Optional[_DaskCollection],
-    ) -> "DaskXGBClassifier":
+    ) -> Self:
         params = self.get_xgb_params()
-        model, metric, params, feature_weights = self._configure_fit(
-            xgb_model, params, feature_weights
-        )
+        model, metric, params = self._configure_fit(xgb_model, params)
 
         dtrain, evals = await _async_wrap_evaluation_matrices(
             self.client,
@@ -1707,7 +1681,7 @@ class DaskXGBClassifier(XGBClassifierBase, DaskScikitLearnBase):
             qid=None,
             sample_weight=sample_weight,
             base_margin=base_margin,
-            feature_weights=feature_weights,
+            feature_weights=self.feature_weights,
             eval_set=eval_set,
             sample_weight_eval_set=sample_weight_eval_set,
             base_margin_eval_set=base_margin_eval_set,
@@ -1719,16 +1693,41 @@ class DaskXGBClassifier(XGBClassifierBase, DaskScikitLearnBase):
         )
 
         # pylint: disable=attribute-defined-outside-init
-        if isinstance(y, da.Array):
-            self.classes_ = await self.client.compute(da.unique(y))
+        if isinstance(y, dd.Series) or (
+            isinstance(y, dd.DataFrame) and len(y.columns) == 1
+        ):
+            labels_series = y if isinstance(y, dd.Series) else y[y.columns[0]]
+            # The result is collected on the client, so avoid a distributed shuffle
+            # using only 1 output partition.
+            classes = labels_series.drop_duplicates(split_out=1)
         else:
-            self.classes_ = await self.client.compute(y.drop_duplicates())
-        if _is_cudf_ser(self.classes_):
-            self.classes_ = self.classes_.to_cupy()
-        if _is_cupy_alike(self.classes_):
-            self.classes_ = self.classes_.get()
-        self.classes_ = numpy.array(self.classes_)
-        self.n_classes_ = len(self.classes_)
+            labels = y if isinstance(y, da.Array) else y.to_dask_array()
+            if labels.ndim == 2:
+                n_columns = labels.shape[1]
+                assert isinstance(n_columns, int)
+                row_chunks = tuple(chunk * n_columns for chunk in labels.chunks[0])
+
+                def flatten(block: Any) -> Any:
+                    return block.reshape(-1)
+
+                # Use map_blocks to keep the computation lazy, so that we don't go
+                # through the data twice (shape and unique).
+                labels = da.map_blocks(
+                    flatten,
+                    labels,
+                    chunks=(row_chunks,),
+                    drop_axis=1,
+                    dtype=labels.dtype,
+                )
+            classes = da.unique(labels)
+        classes = await self.client.compute(classes)
+
+        if _is_cudf_ser(classes):
+            classes = classes.to_cupy()
+        if _is_cupy_alike(classes):
+            classes = classes.get()
+        classes = numpy.unique(numpy.asarray(classes))
+        self.n_classes_ = len(classes)
 
         if self.n_classes_ > 2:
             params["objective"] = "multi:softprob"
@@ -1737,7 +1736,7 @@ class DaskXGBClassifier(XGBClassifierBase, DaskScikitLearnBase):
             params["objective"] = "binary:logistic"
 
         if callable(self.objective):
-            obj: Optional[Callable] = _objective_decorator(self.objective)
+            obj: Optional[CustomObj] = _objective_decorator(self.objective)
         else:
             obj = None
         results = await self.client.sync(
@@ -1745,7 +1744,6 @@ class DaskXGBClassifier(XGBClassifierBase, DaskScikitLearnBase):
             asynchronous=True,
             client=self.client,
             global_config=config.get_config(),
-            dconfig=_get_dask_config(),
             params=params,
             dtrain=dtrain,
             num_boost_round=self.get_num_boosting_rounds(),
@@ -1777,7 +1775,6 @@ class DaskXGBClassifier(XGBClassifierBase, DaskScikitLearnBase):
         xgb_model: Optional[Union[Booster, str, XGBModel]] = None,
         sample_weight_eval_set: Optional[Sequence[_DaskCollection]] = None,
         base_margin_eval_set: Optional[Sequence[_DaskCollection]] = None,
-        feature_weights: Optional[_DaskCollection] = None,
     ) -> "DaskXGBClassifier":
         args = {k: v for k, v in locals().items() if k not in ("self", "__class__")}
         return self._client_sync(self._fit_async, **args)
@@ -1822,7 +1819,8 @@ class DaskXGBClassifier(XGBClassifierBase, DaskScikitLearnBase):
             iteration_range=iteration_range,
         )
 
-    predict_proba.__doc__ = XGBClassifier.predict_proba.__doc__
+    if XGBClassifier.predict_proba.__doc__ is not None:
+        predict_proba.__doc__ = XGBClassifier.predict_proba.__doc__
 
     async def _predict_async(
         self,
@@ -1848,13 +1846,17 @@ class DaskXGBClassifier(XGBClassifierBase, DaskScikitLearnBase):
         else:
             assert len(pred_probs.shape) == 2
             assert isinstance(pred_probs, da.Array)
-            # when using da.argmax directly, dask will construct a numpy based return
-            # array, which runs into error when computing GPU based prediction.
+            if self.n_classes_ != 2:
+                # When using da.argmax directly, dask will construct a numpy based
+                # return array, which runs into error when computing GPU predictions.
 
-            def _argmax(x: Any) -> Any:
-                return x.argmax(axis=1)
+                def _argmax(x: Any) -> Any:
+                    return x.argmax(axis=1)
 
-            preds = da.map_blocks(_argmax, pred_probs, drop_axis=1)
+                preds = da.map_blocks(_argmax, pred_probs, drop_axis=1)
+            else:
+                # Multi-label classification has one binary output per target.
+                preds = (pred_probs > 0.5).astype(int)
         return preds
 
 
@@ -1916,12 +1918,9 @@ class DaskXGBRanker(XGBRankerMixIn, DaskScikitLearnBase):
         eval_qid: Optional[Sequence[_DaskCollection]],
         verbose: Union[int, bool],
         xgb_model: Optional[Union[XGBModel, Booster]],
-        feature_weights: Optional[_DaskCollection],
-    ) -> "DaskXGBRanker":
+    ) -> Self:
         params = self.get_xgb_params()
-        model, metric, params, feature_weights = self._configure_fit(
-            xgb_model, params, feature_weights
-        )
+        model, metric, params = self._configure_fit(xgb_model, params)
         dtrain, evals = await _async_wrap_evaluation_matrices(
             self.client,
             device=self.device,
@@ -1933,7 +1932,7 @@ class DaskXGBRanker(XGBRankerMixIn, DaskScikitLearnBase):
             qid=qid,
             sample_weight=sample_weight,
             base_margin=base_margin,
-            feature_weights=feature_weights,
+            feature_weights=self.feature_weights,
             eval_set=eval_set,
             sample_weight_eval_set=sample_weight_eval_set,
             base_margin_eval_set=base_margin_eval_set,
@@ -1948,7 +1947,6 @@ class DaskXGBRanker(XGBRankerMixIn, DaskScikitLearnBase):
             asynchronous=True,
             client=self.client,
             global_config=config.get_config(),
-            dconfig=_get_dask_config(),
             params=params,
             dtrain=dtrain,
             num_boost_round=self.get_num_boosting_rounds(),
@@ -1983,7 +1981,6 @@ class DaskXGBRanker(XGBRankerMixIn, DaskScikitLearnBase):
         xgb_model: Optional[Union[XGBModel, str, Booster]] = None,
         sample_weight_eval_set: Optional[Sequence[_DaskCollection]] = None,
         base_margin_eval_set: Optional[Sequence[_DaskCollection]] = None,
-        feature_weights: Optional[_DaskCollection] = None,
     ) -> "DaskXGBRanker":
         msg = "Use the `qid` instead of the `group` with the dask interface."
         if not (group is None and eval_group is None):
@@ -2085,18 +2082,23 @@ class DaskXGBRanker(XGBRankerMixIn, DaskScikitLearnBase):
             xgb_model=xgb_model,
             sample_weight_eval_set=sample_weight_eval_set,
             base_margin_eval_set=base_margin_eval_set,
-            feature_weights=feature_weights,
         )
 
     # FIXME(trivialfis): arguments differ due to additional parameters like group and
     # qid.
-    fit.__doc__ = XGBRanker.fit.__doc__
+    if XGBRanker.fit.__doc__ is not None:
+        fit.__doc__ = XGBRanker.fit.__doc__
 
 
 @xgboost_model_doc(
     """Implementation of the Scikit-Learn API for XGBoost Random Forest Regressor.
 
     .. versionadded:: 1.4.0
+
+    .. deprecated:: 3.4.0
+
+        This estimator is deprecated and will be removed in a future release. See
+        :doc:`/tutorials/rf` for alternatives.
 
 """,
     ["model", "objective"],
@@ -2117,6 +2119,7 @@ class DaskXGBRFRegressor(DaskXGBRegressor):
         coll_cfg: Optional[CollConfig] = None,
         **kwargs: Any,
     ) -> None:
+        _warn_rf_deprecated("DaskXGBRFRegressor")
         super().__init__(
             learning_rate=learning_rate,
             subsample=subsample,
@@ -2147,7 +2150,6 @@ class DaskXGBRFRegressor(DaskXGBRegressor):
         xgb_model: Optional[Union[Booster, str, XGBModel]] = None,
         sample_weight_eval_set: Optional[Sequence[_DaskCollection]] = None,
         base_margin_eval_set: Optional[Sequence[_DaskCollection]] = None,
-        feature_weights: Optional[_DaskCollection] = None,
     ) -> "DaskXGBRFRegressor":
         args = {k: v for k, v in locals().items() if k not in ("self", "__class__")}
         _check_rf_callback(self.early_stopping_rounds, self.callbacks)
@@ -2159,6 +2161,11 @@ class DaskXGBRFRegressor(DaskXGBRegressor):
     """Implementation of the Scikit-Learn API for XGBoost Random Forest Classifier.
 
     .. versionadded:: 1.4.0
+
+    .. deprecated:: 3.4.0
+
+        This estimator is deprecated and will be removed in a future release. See
+        :doc:`/tutorials/rf` for alternatives.
 
 """,
     ["model", "objective"],
@@ -2179,6 +2186,7 @@ class DaskXGBRFClassifier(DaskXGBClassifier):
         coll_cfg: Optional[CollConfig] = None,
         **kwargs: Any,
     ) -> None:
+        _warn_rf_deprecated("DaskXGBRFClassifier")
         super().__init__(
             learning_rate=learning_rate,
             subsample=subsample,
@@ -2209,7 +2217,6 @@ class DaskXGBRFClassifier(DaskXGBClassifier):
         xgb_model: Optional[Union[Booster, str, XGBModel]] = None,
         sample_weight_eval_set: Optional[Sequence[_DaskCollection]] = None,
         base_margin_eval_set: Optional[Sequence[_DaskCollection]] = None,
-        feature_weights: Optional[_DaskCollection] = None,
     ) -> "DaskXGBRFClassifier":
         args = {k: v for k, v in locals().items() if k not in ("self", "__class__")}
         _check_rf_callback(self.early_stopping_rounds, self.callbacks)

@@ -1,50 +1,54 @@
 /**
- * Copyright 2019-2025, XGBoost Contributors
+ * Copyright 2019-2026, XGBoost Contributors
  */
 
 #ifndef XGBOOST_DATA_ELLPACK_PAGE_SOURCE_H_
 #define XGBOOST_DATA_ELLPACK_PAGE_SOURCE_H_
 
-#include <cstdint>  // for int32_t
-#include <limits>   // for numeric_limits
-#include <memory>   // for shared_ptr
-#include <tuple>    // for tuple
-#include <utility>  // for move
-#include <vector>   // for vector
+#include <algorithm>  // for max_element
+#include <array>      // for array
+#include <cstddef>    // for size_t
+#include <cstdint>    // for int32_t
+#include <limits>     // for numeric_limits
+#include <memory>     // for shared_ptr
+#include <mutex>      // for mutex
+#include <tuple>      // for tuple
+#include <utility>    // for move
+#include <vector>     // for vector
 
-#include "../common/compressed_iterator.h"  // for CompressedByteT
-#include "../common/cuda_rt_utils.h"        // for SupportsPageableMem, SupportsAts
-#include "../common/device_compression.h"   // for SnappyDecomprMgr
-#include "../common/hist_util.h"            // for HistogramCuts
-#include "../common/ref_resource_view.h"    // for RefResourceView
-#include "../data/batch_utils.h"            // for AutoHostRatio
-#include "ellpack_page.h"                   // for EllpackPage
-#include "ellpack_page_raw_format.h"        // for EllpackPageRawFormat
-#include "sparse_page_source.h"             // for PageSourceIncMixIn
-#include "xgboost/base.h"                   // for bst_idx_t
-#include "xgboost/context.h"                // for DeviceOrd
-#include "xgboost/data.h"                   // for BatchParam
-#include "xgboost/span.h"                   // for Span
-
-namespace xgboost::curt {
-class StreamPool;
-}
-namespace xgboost::common::cuda_impl {
-class HostPinnedMemPool;
-}  // namespace xgboost::common::cuda_impl
+#include "../common/cuda_rt_utils.h"      // for SupportsPageableMem, SupportsAts
+#include "../common/hist_util.h"          // for HistogramCuts
+#include "../common/ref_resource_view.h"  // for RefResourceView
+#include "../data/batch_utils.h"          // for AutoHostRatio
+#include "ellpack_page.h"                 // for EllpackPage, CompressedByteT
+#include "ellpack_page_raw_format.h"      // for EllpackPageRawFormat
+#include "sparse_page_source.h"           // for PageSourceIncMixIn
+#include "xgboost/base.h"                 // for bst_idx_t
+#include "xgboost/context.h"              // for DeviceOrd
+#include "xgboost/data.h"                 // for BatchParam
+#include "xgboost/span.h"                 // for Span
 
 namespace xgboost::data {
+// Keep two device buffers and allocate temporary ones if both are in use.
+class EllpackPagePool {
+  std::array<std::shared_ptr<common::ResourceHandler>, ::xgboost::cuda_impl::DftPrefetchBatches()>
+      pages_;
+  std::mutex mutex_;
+  std::size_t const max_bytes_;
+
+ public:
+  explicit EllpackPagePool(std::size_t max_bytes) : max_bytes_{max_bytes} {}
+  [[nodiscard]] common::RefResourceView<common::CompressedByteT> Allocate(std::size_t n_bytes);
+};
+
 struct EllpackCacheInfo {
   BatchParam param;
   // The size ratio the host cache vs. the total cache
   double cache_host_ratio{::xgboost::cuda_impl::AutoHostRatio()};
   float missing{std::numeric_limits<float>::quiet_NaN()};
-  // The ratio of the cache that can be compressed. Used for testing.
-  float hw_decomp_ratio{std::numeric_limits<float>::quiet_NaN()};
-  bool allow_decomp_fallback{false};
   std::vector<bst_idx_t> cache_mapping;
   std::vector<bst_idx_t> buffer_bytes;  // N bytes of the concatenated pages.
-  std::vector<bst_idx_t> buffer_rows;
+  std::vector<bst_idx_t> buffer_rows;   // The number of rows for each batch after concatenation.
 
   EllpackCacheInfo() = default;
   EllpackCacheInfo(BatchParam param, double h_ratio, float missing)
@@ -52,9 +56,7 @@ struct EllpackCacheInfo {
   EllpackCacheInfo(BatchParam param, ExtMemConfig const& config)
       : param{std::move(param)},
         cache_host_ratio{config.cache_host_ratio},
-        missing{config.missing},
-        hw_decomp_ratio{config.hw_decomp_ratio},
-        allow_decomp_fallback{config.allow_decomp_fallback} {}
+        missing{config.missing} {}
 
   // Only effective for host-based cache.
   // The number of batches for the concatenated cache.
@@ -73,13 +75,9 @@ struct EllpackMemCache {
   // The device portion of each page.
   using DPage = common::RefResourceView<common::CompressedByteT>;
   std::vector<DPage> d_pages;
-  // Storage for decompression parameters and the compressed buffer.
-  using CPage = std::pair<dc::SnappyDecomprMgr, common::RefResourceView<std::uint8_t>>;
-  // Compressed host page.
-  std::vector<CPage> c_pages;
 
-  using PagePtr = std::tuple<EllpackPageImpl const*, DPage const*, CPage const*>;
-  using PageRef = std::tuple<std::unique_ptr<EllpackPageImpl>&, DPage&, CPage&>;
+  using PagePtr = std::tuple<EllpackPageImpl const*, DPage const*>;
+  using PageRef = std::tuple<std::unique_ptr<EllpackPageImpl>&, DPage&>;
 
   std::vector<std::size_t> offsets;
   // Size of each batch before concatenation.
@@ -90,13 +88,8 @@ struct EllpackMemCache {
   std::vector<std::size_t> const buffer_bytes;
   std::vector<bst_idx_t> const buffer_rows;
   double const cache_host_ratio;
-  float const hw_decomp_ratio;
-  bool const allow_decomp_fallback;
 
-  std::unique_ptr<curt::StreamPool> streams;  // For decompression
-  std::shared_ptr<common::cuda_impl::HostPinnedMemPool> pool;
-
-  explicit EllpackMemCache(EllpackCacheInfo cinfo, std::int32_t n_workers);
+  explicit EllpackMemCache(EllpackCacheInfo cinfo);
   ~EllpackMemCache();
 
   // The number of bytes of the entire cache.
@@ -154,7 +147,7 @@ class EllpackHostCacheStream {
    * @param page[out] The returned page.
    * @param prefetch_copy[in] Does the stream need to copy the page?
    */
-  void Read(Context const* ctx, EllpackPage* page, bool prefetch_copy) const;
+  void Read(Context const* ctx, EllpackPage* page, bool prefetch_copy, EllpackPagePool* pool) const;
   /**
    * @brief Add a new page to the host cache.
    *
@@ -164,7 +157,7 @@ class EllpackHostCacheStream {
    * @return Whether a new cache page is create. False if the new page is appended to the
    * previous one.
    */
-  [[nodiscard]] bool Write(EllpackPage const& page);
+  [[nodiscard]] bool Write(Context const* ctx, EllpackPage const& page);
 };
 
 namespace detail {
@@ -177,8 +170,10 @@ class EllpackFormatPolicy {
   std::shared_ptr<common::HistogramCuts const> cuts_{nullptr};
   DeviceOrd device_;
   bool has_hmm_{curt::SupportsPageableMem()};
+  Context const* ctx_{nullptr};
 
   EllpackCacheInfo cache_info_;
+  std::unique_ptr<EllpackPagePool> pool_;
   static_assert(std::is_same_v<S, EllpackPage>);
 
  public:
@@ -187,10 +182,8 @@ class EllpackFormatPolicy {
  public:
   EllpackFormatPolicy() {
     StringView msg{" The overhead of iterating through external memory might be significant."};
-    if (!has_hmm_) {
+    if (!(has_hmm_ || curt::SupportsAts())) {
       LOG(WARNING) << "CUDA heterogeneous memory management is not available." << msg;
-    } else if (!curt::SupportsAts()) {
-      LOG(WARNING) << "CUDA address translation service is not available." << msg;
     }
     if (!(GlobalConfigThreadLocalStore::Get()->use_rmm ||
           GlobalConfigThreadLocalStore::Get()->use_cuda_async_pool)) {
@@ -216,14 +209,19 @@ class EllpackFormatPolicy {
 
   [[nodiscard]] auto CreatePageFormat(BatchParam const& param) const {
     CHECK_EQ(cuts_->cut_values_.Device(), device_);
-    std::unique_ptr<FormatT> fmt{new EllpackPageRawFormat{cuts_, device_, param, has_hmm_}};
+    std::unique_ptr<FormatT> fmt{
+        new EllpackPageRawFormat{ctx_, cuts_, device_, param, has_hmm_, pool_.get()}};
     return fmt;
   }
-  void SetCuts(std::shared_ptr<common::HistogramCuts const> cuts, DeviceOrd device,
-               EllpackCacheInfo cinfo) {
+  void SetCuts(Context const* ctx, std::shared_ptr<common::HistogramCuts const> cuts,
+               DeviceOrd device, EllpackCacheInfo cinfo) {
+    this->ctx_ = ctx;
     std::swap(this->cuts_, cuts);
     this->device_ = device;
     CHECK(this->device_.IsCUDA());
+    CHECK(!cinfo.buffer_bytes.empty());
+    this->pool_ = std::make_unique<EllpackPagePool>(
+        *std::max_element(cinfo.buffer_bytes.cbegin(), cinfo.buffer_bytes.cend()));
     this->cache_info_ = std::move(cinfo);
   }
   [[nodiscard]] auto GetCuts() const {
@@ -232,6 +230,8 @@ class EllpackFormatPolicy {
   }
   [[nodiscard]] auto Device() const { return this->device_; }
   [[nodiscard]] auto const& CacheInfo() { return this->cache_info_; }
+  [[nodiscard]] auto Ctx() const { return this->ctx_; }
+  void DestroyPage(std::shared_ptr<S>* page) const;
 };
 
 template <typename S, template <typename> typename F>
@@ -313,7 +313,7 @@ class EllpackPageSourceImpl : public PageSourceIncMixIn<EllpackPage, F> {
         feature_types_{feature_types} {
     this->source_ = source;
     cuts->SetDevice(ctx->Device());
-    this->SetCuts(std::move(cuts), ctx->Device(), cinfo);
+    this->SetCuts(ctx, std::move(cuts), ctx->Device(), cinfo);
     this->Fetch();
   }
 
@@ -355,7 +355,7 @@ class ExtEllpackPageSourceImpl : public ExtQantileSourceMixin<EllpackPage, Forma
         info_{info},
         ext_info_{std::move(ext_info)} {
     cuts->SetDevice(ctx->Device());
-    this->SetCuts(std::move(cuts), ctx->Device(), cinfo);
+    this->SetCuts(ctx, std::move(cuts), ctx->Device(), cinfo);
     CHECK(!this->cache_info_->written);
     this->source_->Reset();
     CHECK(this->source_->Next());
@@ -385,6 +385,11 @@ using ExtEllpackPageSource =
     ExtEllpackPageSourceImpl<EllpackMmapStreamPolicy<EllpackPage, EllpackFormatPolicy>>;
 
 #if !defined(XGBOOST_USE_CUDA) && !defined(XGBOOST_USE_HIP)
+template <typename S>
+inline void EllpackFormatPolicy<S>::DestroyPage(std::shared_ptr<S>* page) const {
+  page->reset();
+}
+
 template <typename F>
 inline void EllpackPageSourceImpl<F>::Fetch() {
   // silent the warning about unused variables.

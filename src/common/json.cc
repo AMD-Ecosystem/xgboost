@@ -1,5 +1,5 @@
 /**
- * Copyright 2019-2024, XGBoost Contributors
+ * Copyright 2019-2026, XGBoost Contributors
  */
 #include "xgboost/json.h"
 
@@ -36,8 +36,19 @@ void JsonWriter::Visit(F32Array const* arr) {
   this->WriteArray(arr, [](float v) { return Json{v}; });
 }
 namespace {
-auto to_i64 = [](auto v) { return Json{static_cast<int64_t>(v)}; };
+auto to_i64 = [](auto v) {
+  return Json{static_cast<int64_t>(v)};
+};
+
+void CheckU64Range(U64Array const* arr) {
+  auto const& array = arr->GetArray();
+  auto supported_int = std::none_of(array.cbegin(), array.cend(), [](auto const& v) {
+    return v > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+  });
+  CHECK(supported_int) << "Unsigned integers larger than INT64_MAX are not supported.";
+}
 }  // anonymous namespace
+
 void JsonWriter::Visit(I8Array const* arr) { this->WriteArray(arr, to_i64); }
 void JsonWriter::Visit(U8Array const* arr) { this->WriteArray(arr, to_i64); }
 void JsonWriter::Visit(I16Array const* arr) { this->WriteArray(arr, to_i64); }
@@ -45,7 +56,10 @@ void JsonWriter::Visit(U16Array const* arr) { this->WriteArray(arr, to_i64); }
 void JsonWriter::Visit(I32Array const* arr) { this->WriteArray(arr, to_i64); }
 void JsonWriter::Visit(U32Array const* arr) { this->WriteArray(arr, to_i64); }
 void JsonWriter::Visit(I64Array const* arr) { this->WriteArray(arr, to_i64); }
-void JsonWriter::Visit(U64Array const* arr) { this->WriteArray(arr, to_i64); }  // dangerous
+void JsonWriter::Visit(U64Array const* arr) {
+  CheckU64Range(arr);
+  this->WriteArray(arr, to_i64);
+}
 
 void JsonWriter::Visit(JsonObject const* obj) {
   stream_->emplace_back('{');
@@ -58,7 +72,7 @@ void JsonWriter::Visit(JsonObject const* obj) {
     stream_->emplace_back(':');
     this->Save(value.second);
 
-    if (i != size-1) {
+    if (i != size - 1) {
       stream_->emplace_back(',');
     }
     i++;
@@ -89,26 +103,26 @@ void JsonWriter::Visit(JsonInteger const* num) {
   std::memcpy(stream_->data() + ori_size, i2s_buffer_.data(), digits);
 }
 
-void JsonWriter::Visit(JsonNull const* ) {
-    auto s = stream_->size();
-    stream_->resize(s + 4);
-    auto& buf = (*stream_);
-    buf[s + 0] = 'n';
-    buf[s + 1] = 'u';
-    buf[s + 2] = 'l';
-    buf[s + 3] = 'l';
+void JsonWriter::Visit(JsonNull const*) {
+  auto s = stream_->size();
+  stream_->resize(s + 4);
+  auto& buf = (*stream_);
+  buf[s + 0] = 'n';
+  buf[s + 1] = 'u';
+  buf[s + 2] = 'l';
+  buf[s + 3] = 'l';
 }
 
 void JsonWriter::Visit(JsonString const* str) {
-    std::string buffer;
-    buffer += '"';
-    auto const& string = str->GetString();
-    common::EscapeU8(string, &buffer);
-    buffer += '"';
+  std::string buffer;
+  buffer += '"';
+  auto const& string = str->GetString();
+  common::EscapeU8(string, &buffer);
+  buffer += '"';
 
-    auto s = stream_->size();
-    stream_->resize(s + buffer.size());
-    std::memcpy(stream_->data() + s, buffer.data(), buffer.size());
+  auto s = stream_->size();
+  stream_->resize(s + buffer.size());
+  std::memcpy(stream_->data() + s, buffer.data(), buffer.size());
 }
 
 void JsonWriter::Visit(JsonBoolean const* boolean) {
@@ -133,7 +147,7 @@ void JsonWriter::Visit(JsonBoolean const* boolean) {
 }
 
 // Value
-std::string Value::TypeStr() const {
+std::string_view Value::TypeStr() const {
   switch (kind_) {
     case ValueKind::kString:
       return "String";
@@ -209,7 +223,9 @@ void JsonObject::Save(JsonWriter* writer) const { writer->Visit(this); }
 
 // Json String
 bool JsonString::operator==(Value const& rhs) const {
-  if (!IsA<JsonString>(&rhs)) { return false; }
+  if (!IsA<JsonString>(&rhs)) {
+    return false;
+  }
   return Cast<JsonString const>(&rhs)->GetString() == str_;
 }
 
@@ -293,7 +309,9 @@ template class JsonTypedArray<std::uint64_t, Value::ValueKind::kU64Array>;
 
 // Json Number
 bool JsonNumber::operator==(Value const& rhs) const {
-  if (!IsA<JsonNumber>(&rhs)) { return false; }
+  if (!IsA<JsonNumber>(&rhs)) {
+    return false;
+  }
   auto r_num = Cast<JsonNumber const>(&rhs)->GetNumber();
   if (std::isinf(number_)) {
     return std::isinf(r_num);
@@ -308,7 +326,9 @@ void JsonNumber::Save(JsonWriter* writer) const { writer->Visit(this); }
 
 // Json Integer
 bool JsonInteger::operator==(Value const& rhs) const {
-  if (!IsA<JsonInteger>(&rhs)) { return false; }
+  if (!IsA<JsonInteger>(&rhs)) {
+    return false;
+  }
   return integer_ == Cast<JsonInteger const>(&rhs)->GetInteger();
 }
 
@@ -316,7 +336,9 @@ void JsonInteger::Save(JsonWriter* writer) const { writer->Visit(this); }
 
 // Json Null
 bool JsonNull::operator==(Value const& rhs) const {
-  if (!IsA<JsonNull>(&rhs)) { return false; }
+  if (!IsA<JsonNull>(&rhs)) {
+    return false;
+  }
   return true;
 }
 
@@ -324,7 +346,9 @@ void JsonNull::Save(JsonWriter* writer) const { writer->Visit(this); }
 
 // Json Boolean
 bool JsonBoolean::operator==(Value const& rhs) const {
-  if (!IsA<JsonBoolean>(&rhs)) { return false; }
+  if (!IsA<JsonBoolean>(&rhs)) {
+    return false;
+  }
   return boolean_ == Cast<JsonBoolean const>(&rhs)->GetBoolean();
 }
 
@@ -336,19 +360,20 @@ Json JsonReader::Parse() {
   while (true) {
     SkipSpaces();
     auto c = PeekNextChar();
-    if (c == -1) { break; }
+    if (c == -1) {
+      break;
+    }
 
     if (c == '{') {
       return ParseObject();
-    } else if ( c == '[' ) {
+    } else if (c == '[') {
       return ParseArray();
-    } else if ( c == '-' || std::isdigit(c) ||
-                c == 'N' || c == 'I') {
+    } else if (c == '-' || std::isdigit(c) || c == 'N' || c == 'I') {
       // For now we only accept `NaN`, not `nan` as the later violates LR(1) with `null`.
       return ParseNumber();
-    } else if ( c == '\"' ) {
+    } else if (c == '\"') {
       return ParseString();
-    } else if ( c == 't' || c == 'f' ) {
+    } else if (c == 't' || c == 'f') {
       return ParseBoolean();
     } else if (c == 'n') {
       return ParseNull();
@@ -377,10 +402,10 @@ void JsonReader::Error(std::string msg) const {
   }
 
   constexpr size_t kExtend = 8;
-  auto beg = static_cast<int64_t>(cursor_.Pos()) -
-             static_cast<int64_t>(kExtend) < 0 ? 0 : cursor_.Pos() - kExtend;
-  auto end = cursor_.Pos() + kExtend >= raw_str_.size() ?
-             raw_str_.size() : cursor_.Pos() + kExtend;
+  auto beg = static_cast<int64_t>(cursor_.Pos()) - static_cast<int64_t>(kExtend) < 0
+                 ? 0
+                 : cursor_.Pos() - kExtend;
+  auto end = cursor_.Pos() + kExtend >= raw_str_.size() ? raw_str_.size() : cursor_.Pos() + kExtend;
 
   auto raw_portion = raw_str_.substr(beg, end - beg);
   std::string portion;
@@ -428,7 +453,7 @@ void JsonReader::SkipSpaces() {
 void ParseStr(std::string const& str) {
   size_t end = 0;
   for (size_t i = 0; i < str.size(); ++i) {
-    if (str[i] == '"' && i > 0 && str[i-1] != '\\') {
+    if (str[i] == '"' && i > 0 && str[i - 1] != '\\') {
       end = i;
       break;
     }
@@ -437,24 +462,59 @@ void ParseStr(std::string const& str) {
   result.resize(end);
 }
 
-Json JsonReader::ParseString() {
-  Char ch { GetConsecutiveChar('\"') };  // NOLINT
+std::string JsonReader::ParseStringLiteral() {
+  Char ch{GetConsecutiveChar('\"')};  // NOLINT
+
+  // Fast path: scan ahead for the closing quote. When the literal contains no
+  // escape sequence (the overwhelmingly common case), construct the string in
+  // one piece instead of character by character.
+  char const* data = raw_str_.c_str();
+  std::size_t const size = raw_str_.size();
+  std::size_t const begin = cursor_.Pos();
+  std::size_t pos = begin;
+  while (pos < size) {
+    char c = data[pos];
+    if (c == '\"') {
+      std::string str{data + begin, pos - begin};
+      cursor_.Forward(static_cast<uint32_t>(pos - begin + 1));  // literal + closing quote
+      return str;
+    }
+    if (c == '\\' || c == '\r' || c == '\n') {
+      break;  // escape sequence or malformed literal: handled by the loop below
+    }
+    ++pos;
+  }
+
+  // Slow path: handles escape sequences and reports malformed literals. The
+  // cursor was not advanced by the scan above, so this parses the whole
+  // literal exactly as the previous implementation did.
   std::string str;
   while (true) {
     ch = GetNextChar();
     if (ch == '\\') {
       Char next{GetNextChar()};
       switch (next) {
-        case 'r':  str += u8"\r"; break;
-        case 'n':  str += u8"\n"; break;
-        case '\\': str += u8"\\"; break;
-        case 't':  str += u8"\t"; break;
-        case '\"': str += u8"\""; break;
+        case 'r':
+          str += u8"\r";
+          break;
+        case 'n':
+          str += u8"\n";
+          break;
+        case '\\':
+          str += u8"\\";
+          break;
+        case 't':
+          str += u8"\t";
+          break;
+        case '\"':
+          str += u8"\"";
+          break;
         case 'u':
           str += ch;
           str += 'u';
           break;
-        default: Error("Unknown escape");
+        default:
+          Error("Unknown escape");
       }
     } else {
       if (ch == '\"') break;
@@ -464,6 +524,11 @@ Json JsonReader::ParseString() {
       Expect('\"', ch);
     }
   }
+  return str;
+}
+
+Json JsonReader::ParseString() {
+  std::string str = this->ParseStringLiteral();
   return Json(std::move(str));
 }
 
@@ -482,14 +547,16 @@ Json JsonReader::ParseNull() {
 Json JsonReader::ParseArray() {
   std::vector<Json> data;
 
-  Char ch { GetConsecutiveChar('[') };  // NOLINT
+  Char ch{GetConsecutiveChar('[')};  // NOLINT
   while (true) {
     if (PeekNextChar() == ']') {
       GetConsecutiveChar(']');
       return Json(std::move(data));
     }
-    auto obj = Parse();
-    data.emplace_back(obj);
+    // Copy instead of moving: the move constructor of Json allocates a null value for
+    // the moved-from object, a copy only bumps the reference count.
+    Json value{Parse()};
+    data.push_back(value);
     ch = GetNextNonSpaceChar();
     if (ch == ']') break;
     if (ch != ',') {
@@ -520,7 +587,11 @@ Json JsonReader::ParseObject() {
     if (ch != '"') {
       Expect('"', ch);
     }
-    Json key = ParseString();
+    // Parse the key as a plain string: wrapping it in a Json (as ParseString
+    // does) costs a heap-allocated value that is immediately unwrapped, and
+    // `data[key] = ...` would then copy the key and default-construct the
+    // mapped value. insert_or_assign preserves last-duplicate-wins semantics.
+    std::string key = this->ParseStringLiteral();
 
     ch = GetNextNonSpaceChar();
 
@@ -528,9 +599,10 @@ Json JsonReader::ParseObject() {
       Expect(':', ch);
     }
 
-    Json value { Parse() };
+    Json value{Parse()};
 
-    data[get<String>(key)] = std::move(value);
+    // Copy for the same reason as in ParseArray: a new entry would be move-constructed.
+    data.insert_or_assign(std::move(key), value);
 
     ch = GetNextNonSpaceChar();
 
@@ -558,19 +630,19 @@ Json JsonReader::ParseNumber() {
 
   bool negative = false;
   switch (*p) {
-  case '-': {
-    negative = true;
-    ++p;
-    break;
-  }
-  case '+': {
-    negative = false;
-    ++p;
-    break;
-  }
-  default: {
-    break;
-  }
+    case '-': {
+      negative = true;
+      ++p;
+      break;
+    }
+    case '+': {
+      negative = false;
+      ++p;
+      break;
+    }
+    default: {
+      break;
+    }
   }
 
   if (XGBOOST_EXPECT(*p == 'I', false)) {
@@ -587,7 +659,11 @@ Json JsonReader::ParseNumber() {
 
   bool is_float = false;
 
+  // Accumulate negatively so INT64_MIN never needs a positive signed magnitude.
   int64_t i = 0;
+  auto limit =
+      negative ? std::numeric_limits<int64_t>::min() : -std::numeric_limits<int64_t>::max();
+  bool overflow = false;
 
   if (*p == '0') {
     i = 0;
@@ -595,7 +671,13 @@ Json JsonReader::ParseNumber() {
   }
 
   while (XGBOOST_EXPECT(*p >= '0' && *p <= '9', true)) {
-    i = i * 10 + (*p - '0');
+    auto digit = *p - '0';
+    if (!overflow) {
+      overflow = i < (limit + digit) / 10;
+      if (!overflow) {
+        i = i * 10 - digit;
+      }
+    }
     p++;
   }
 
@@ -604,7 +686,6 @@ Json JsonReader::ParseNumber() {
     is_float = true;
 
     while (*p >= '0' && *p <= '9') {
-      i = i * 10 + (*p - '0');
       p++;
     }
   }
@@ -614,13 +695,13 @@ Json JsonReader::ParseNumber() {
     p++;
 
     switch (*p) {
-    case '-':
-    case '+': {
-      p++;
-      break;
-    }
-    default:
-      break;
+      case '-':
+      case '+': {
+        p++;
+        break;
+      }
+      default:
+        break;
     }
 
     if (XGBOOST_EXPECT(*p >= '0' && *p <= '9', true)) {
@@ -645,10 +726,10 @@ Json JsonReader::ParseNumber() {
     }
     return Json(static_cast<Number::Float>(f));
   } else {
-    if (negative) {
-      i = -i;
+    if (overflow) {
+      Error("Integer out of range");
     }
-    return Json(JsonInteger(i));
+    return Json(JsonInteger(negative ? i : -i));
   }
 }
 
@@ -708,9 +789,7 @@ void Json::Dump(Json json, std::vector<char>* str, std::ios::openmode mode) {
   }
 }
 
-void Json::Dump(Json json, JsonWriter* writer) {
-  writer->Save(json);
-}
+void Json::Dump(Json json, JsonWriter* writer) { writer->Save(json); }
 
 static_assert(std::is_nothrow_move_constructible_v<Json>);
 static_assert(std::is_nothrow_move_constructible_v<Object>);
@@ -906,23 +985,23 @@ void UBJWriter::Visit(JsonArray const* arr) {
   }
 }
 
-template <typename T, Value::ValueKind kind>
-void WriteTypedArray(JsonTypedArray<T, kind> const* arr, std::vector<char>* stream) {
+template <typename StorageT, typename T, Value::ValueKind kind>
+void WriteTypedArrayAs(JsonTypedArray<T, kind> const* arr, std::vector<char>* stream) {
   stream->emplace_back('[');
   stream->push_back('$');
-  if (std::is_same_v<T, float>) {
+  if (std::is_same_v<StorageT, float>) {
     stream->push_back('d');
-  } else if (std::is_same_v<T, double>) {
+  } else if (std::is_same_v<StorageT, double>) {
     stream->push_back('D');
-  } else if (std::is_same_v<T, std::int8_t>) {
+  } else if (std::is_same_v<StorageT, std::int8_t>) {
     stream->push_back('i');
-  } else if (std::is_same_v<T, std::uint8_t>) {
+  } else if (std::is_same_v<StorageT, std::uint8_t>) {
     stream->push_back('U');
-  } else if (std::is_same_v<T, std::int16_t>) {
+  } else if (std::is_same_v<StorageT, std::int16_t>) {
     stream->push_back('I');
-  } else if (std::is_same_v<T, std::int32_t>) {
+  } else if (std::is_same_v<StorageT, std::int32_t>) {
     stream->push_back('l');
-  } else if (std::is_same_v<T, std::int64_t>) {
+  } else if (std::is_same_v<StorageT, std::int64_t>) {
     stream->push_back('L');
   } else {
     LOG(FATAL) << "Not implemented";
@@ -934,13 +1013,25 @@ void WriteTypedArray(JsonTypedArray<T, kind> const* arr, std::vector<char>* stre
   int64_t n = arr->Size();
   WritePrimitive(n, stream);
   auto s = stream->size();
-  stream->resize(s + arr->Size() * sizeof(T));
+  stream->resize(s + arr->Size() * sizeof(StorageT));
   auto const& vec = arr->GetArray();
   for (int64_t i = 0; i < n; ++i) {
-    auto v = ToBigEndian(vec[i]);
+    StorageT v;
+    if constexpr (std::is_same_v<T, StorageT>) {
+      v = vec[i];
+    } else {
+      static_assert(sizeof(T) == sizeof(StorageT));
+      std::memcpy(&v, &vec[i], sizeof(v));
+    }
+    v = ToBigEndian(v);
     std::memcpy(stream->data() + s, &v, sizeof(v));
     s += sizeof(v);
   }
+}
+
+template <typename T, Value::ValueKind kind>
+void WriteTypedArray(JsonTypedArray<T, kind> const* arr, std::vector<char>* stream) {
+  WriteTypedArrayAs<T>(arr, stream);
 }
 
 void UBJWriter::Visit(F32Array const* arr) { WriteTypedArray(arr, stream_); }
@@ -948,8 +1039,11 @@ void UBJWriter::Visit(F64Array const* arr) { WriteTypedArray(arr, stream_); }
 void UBJWriter::Visit(I8Array const* arr) { WriteTypedArray(arr, stream_); }
 void UBJWriter::Visit(U8Array const* arr) { WriteTypedArray(arr, stream_); }
 void UBJWriter::Visit(I16Array const* arr) { WriteTypedArray(arr, stream_); }
+void UBJWriter::Visit(U16Array const* arr) { WriteTypedArrayAs<std::int16_t>(arr, stream_); }
 void UBJWriter::Visit(I32Array const* arr) { WriteTypedArray(arr, stream_); }
+void UBJWriter::Visit(U32Array const* arr) { WriteTypedArrayAs<std::int32_t>(arr, stream_); }
 void UBJWriter::Visit(I64Array const* arr) { WriteTypedArray(arr, stream_); }
+void UBJWriter::Visit(U64Array const* arr) { WriteTypedArrayAs<std::int64_t>(arr, stream_); }
 
 void UBJWriter::Visit(JsonObject const* obj) {
   stream_->emplace_back('{');

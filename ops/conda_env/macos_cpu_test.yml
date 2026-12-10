@@ -2,13 +2,12 @@ name: macos_test
 channels:
 - conda-forge
 dependencies:
-- python=3.10
+- python=3.12
 - pip
 - wheel
 - pyyaml
 - numpy
 - scipy
-- llvm-openmp
 - scikit-learn>=1.4.1
 - pandas
 - matplotlib
@@ -22,10 +21,11 @@ dependencies:
 - pytest
 - pytest-cov
 - pytest-timeout
-- python-kubernetes
 - urllib3
 - boto3
 - awscli
 - loky>=3.5.1
 - pyarrow
 - cloudpickle
+- pip:
+  - py-ubjson

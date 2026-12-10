@@ -3,6 +3,7 @@
 import copy
 import ctypes
 import json
+import warnings
 from abc import ABC, abstractmethod
 from functools import cache as fcache
 from typing import (
@@ -34,7 +35,7 @@ from ._typing import (
     NumpyDType,
     NumpyOrCupy,
 )
-from .compat import import_cupy, import_pyarrow, lazy_isinstance
+from .compat import import_cudf, import_cupy, import_pyarrow, lazy_isinstance
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -97,8 +98,18 @@ def cuda_array_interface_dict(data: _CudaArrayLikeArg) -> CudaArrayInf:
     if array_hasobject(data):
         raise ValueError("Input data contains `object` dtype.  Expecting numeric data.")
     ainf = data.__cuda_array_interface__
-    if "mask" in ainf:
-        ainf["mask"] = ainf["mask"].__cuda_array_interface__  # type: ignore
+    if "mask" in ainf and ainf["mask"] is not None:
+        mask_ainf = ainf["mask"].__cuda_array_interface__  # type: ignore[union-attr]
+        # Normalize the validity mask to XGBoost's expected layout (`|t1` bit field of
+        # length `n_samples`).
+        typestr = mask_ainf["typestr"]
+        n_samples = ainf["shape"][0]
+        if typestr[1] in ("u", "i", "t") and typestr[2:] == "1" and n_samples:
+            mask_ainf = dict(mask_ainf)
+            mask_ainf["typestr"] = "|t1"
+            mask_ainf["shape"] = (n_samples,)
+            mask_ainf.pop("strides", None)
+        ainf["mask"] = mask_ainf
     return ainf
 
 
@@ -109,52 +120,53 @@ def cuda_array_interface(data: _CudaArrayLikeArg) -> bytes:
     return interface_str
 
 
+class _ArrayInterfaceProxy:
+    """Wrapper type for communicating with numpy and cupy."""
+
+    _interface: Optional[ArrayInf] = None
+
+    @property
+    def __array_interface__(self) -> Optional[ArrayInf]:
+        return self._interface
+
+    @__array_interface__.setter
+    def __array_interface__(self, interface: ArrayInf) -> None:
+        self._interface = copy.copy(interface)
+        # Convert some fields to tuple as required by numpy
+        self._interface["shape"] = tuple(self._interface["shape"])
+        self._interface["data"] = (
+            self._interface["data"][0],
+            self._interface["data"][1],
+        )
+        strides = self._interface.get("strides", None)
+        if strides is not None:
+            self._interface["strides"] = tuple(strides)
+
+    @property
+    def __cuda_array_interface__(self) -> Optional[ArrayInf]:
+        return self.__array_interface__
+
+    @__cuda_array_interface__.setter
+    def __cuda_array_interface__(self, interface: ArrayInf) -> None:
+        self.__array_interface__ = interface
+
+    @property
+    def shape(self) -> Tuple[int, ...]:
+        """Shape of the input array."""
+        aif = self.__array_interface__
+        assert aif is not None
+        return aif["shape"]
+
+    @property
+    def size(self) -> np.signedinteger:
+        """Total size of the input array."""
+        return np.prod(self.shape)
+
+
 def from_array_interface(interface: ArrayInf, zero_copy: bool = False) -> NumpyOrCupy:
     """Convert array interface to numpy or cupy array"""
 
-    class Array:
-        """Wrapper type for communicating with numpy and cupy."""
-
-        _interface: Optional[ArrayInf] = None
-
-        @property
-        def __array_interface__(self) -> Optional[ArrayInf]:
-            return self._interface
-
-        @__array_interface__.setter
-        def __array_interface__(self, interface: ArrayInf) -> None:
-            self._interface = copy.copy(interface)
-            # Convert some fields to tuple as required by numpy
-            self._interface["shape"] = tuple(self._interface["shape"])
-            self._interface["data"] = (
-                self._interface["data"][0],
-                self._interface["data"][1],
-            )
-            strides = self._interface.get("strides", None)
-            if strides is not None:
-                self._interface["strides"] = tuple(strides)
-
-        @property
-        def __cuda_array_interface__(self) -> Optional[ArrayInf]:
-            return self.__array_interface__
-
-        @__cuda_array_interface__.setter
-        def __cuda_array_interface__(self, interface: ArrayInf) -> None:
-            self.__array_interface__ = interface
-
-        @property
-        def shape(self) -> Tuple[int, ...]:
-            """Shape of the input array."""
-            aif = self.__array_interface__
-            assert aif is not None
-            return aif["shape"]
-
-        @property
-        def size(self) -> np.signedinteger:
-            """Total size of the input array."""
-            return np.prod(self.shape)
-
-    arr = Array()
+    arr = _ArrayInterfaceProxy()
 
     # Cupy and numpy might run into issue when constructing an empty array from an array
     # interface. we explicitly check for emptiness.
@@ -204,6 +216,11 @@ def make_array_interface(
     assert addr is not None or length == 0
 
     if addr is None:
+        # `array` still has the placeholder (0,) shape from the empty array used
+        # to derive `typestr`/`descr` above; update it to the actual requested
+        # shape (e.g. (0, n_features) for an empty multi-dimensional result)
+        # instead of always reporting a flat 1-D empty shape.
+        array["shape"] = shape
         return array
 
     array["data"] = (addr, True)
@@ -220,28 +237,22 @@ def is_arrow_dict(data: Any) -> TypeGuard["pa.DictionaryArray"]:
 
 
 class DfCatAccessor(Protocol):
-    """Protocol for pandas cat accessor."""
+    """Protocol for a dataframe categorical accessor."""
 
     @property
     def categories(  # pylint: disable=missing-function-docstring
         self,
-    ) -> "pd.Index": ...
+    ) -> Any: ...
 
     @property
-    def codes(self) -> "pd.Series": ...  # pylint: disable=missing-function-docstring
+    def codes(self) -> Any: ...  # pylint: disable=missing-function-docstring
+
+
+class CudfCatIndex(_CudaArrayLikeArg, Protocol):
+    """Protocol for a cuDF categorical index."""
 
     @property
     def dtype(self) -> np.dtype: ...  # pylint: disable=missing-function-docstring
-
-    @property
-    def values(self) -> np.ndarray: ...  # pylint: disable=missing-function-docstring
-
-    def to_arrow(  # pylint: disable=missing-function-docstring
-        self,
-    ) -> Union["pa.StringArray", "pa.IntegerArray"]: ...
-
-    @property
-    def __cuda_array_interface__(self) -> CudaArrayInf: ...
 
     @property
     def _column(self) -> Any: ...
@@ -340,7 +351,7 @@ def _arrow_cat_names_inf(cats: "pa.StringArray") -> Tuple[StringArray, Any]:
         )
 
     joffset = _arrow_buf_inf(offset.address, "<i4", off_len, None)
-    jdata = _arrow_buf_inf(data.address, "|i1", data.size, None)
+    jdata = _arrow_buf_inf(data.address, "|u1", data.size, None)
     # Categories should not have missing values.
     assert mask is None
 
@@ -375,7 +386,9 @@ def _arrow_array_inf(
             "mask": None,
         }
         if not mask.is_cpu:
-            jmask["stream"] = STREAM_PER_THREAD  # type: ignore
+            jmask["stream"] = (  # type: ignore[index, typeddict-unknown-key]
+                STREAM_PER_THREAD
+            )
     else:
         jmask = None
 
@@ -398,6 +411,11 @@ def _ensure_np_dtype(
     data: DataType, dtype: Optional[NumpyDType]
 ) -> Tuple[np.ndarray, Optional[NumpyDType]]:
     """Ensure the np array has correct type and is contiguous."""
+    if np.ma.is_masked(data):
+        raise ValueError("Masked array is not supported.")
+    if not data.dtype.isnative:
+        data = data.astype(data.dtype.newbyteorder("="), copy=False)
+        dtype = data.dtype
     if array_hasobject(data) or data.dtype in [np.float16, np.bool_]:
         dtype = np.float32
         data = data.astype(dtype, copy=False)
@@ -420,29 +438,54 @@ def array_interface_dict(data: np.ndarray) -> ArrayInf:
     return cast(ArrayInf, ainf)
 
 
+def _check_arrow_string_offsets(last_offset: int) -> None:
+    """Check that the final string offset fits in a 32-bit Arrow array."""
+    if last_offset > np.iinfo(np.int32).max:
+        raise ValueError(
+            "The encoded categories exceed the maximum size of the 32-bit "
+            "offsets used by Arrow string arrays."
+        )
+
+
+def _arrow_string_offsets(lengths: np.ndarray) -> np.ndarray:
+    """Build 32-bit Arrow string offsets from encoded byte lengths."""
+    offsets = np.empty(lengths.size + 1, dtype=np.int64)
+    offsets[0] = 0
+    np.cumsum(lengths, dtype=np.int64, out=offsets[1:])
+    _check_arrow_string_offsets(int(offsets[-1]))
+    return offsets.astype(np.int32)
+
+
 def pd_cat_inf(  # pylint: disable=too-many-locals
-    cats: DfCatAccessor, codes: "pd.Series"
+    cats: "pd.Index", codes: "pd.Series"
 ) -> Tuple[Union[StringArray, ArrayInf], ArrayInf, Tuple]:
-    """Get the array interface representation of pandas category accessor."""
+    """Get the array interface representation of a pandas category index."""
+    from pandas.api.types import infer_dtype, is_float_dtype, is_integer_dtype
+
     # pandas uses -1 to represent missing values for categorical features
     codes = codes.replace(-1, np.nan)
 
-    def is_prim() -> bool:
-        dtype = cats.dtype
-        try:
-            return np.issubdtype(dtype, np.floating) or np.issubdtype(dtype, np.integer)
-        except TypeError:
-            return False
-
-    if is_prim():
+    if is_integer_dtype(cats.dtype) or is_float_dtype(cats.dtype):
         # Numeric index type
-        name_values_num = cats.values
+        cat_dtype: Any = cats.dtype
+        np_dtype = np.dtype(getattr(cat_dtype, "numpy_dtype", cat_dtype))
+        if hasattr(cats, "to_numpy"):
+            name_values_num = cats.to_numpy(dtype=np_dtype)
+        else:
+            name_values_num = np.asarray(cats.values, dtype=np_dtype)
+        name_values_num = np.require(name_values_num, requirements=["A", "C"])
+        if np_dtype == np.dtype(np.uint64) and np.any(
+            name_values_num > np.iinfo(np.int64).max
+        ):
+            raise ValueError(
+                "Category index values must not exceed the signed 64-bit range."
+            )
         jarr_values = array_interface_dict(name_values_num)
-        code_values = codes.values
+        code_values = cast(np.ndarray, codes.values)
         jarr_codes = array_interface_dict(code_values)
         return jarr_values, jarr_codes, (name_values_num, code_values)
 
-    def npstr_to_arrow_strarr(strarr: Any) -> Tuple[np.ndarray, str]:
+    def npstr_to_arrow_strarr(strarr: Any) -> Tuple[np.ndarray, bytes]:
         """Convert a string-like array to an arrow string array."""
         if not isinstance(strarr, np.ndarray):
             if hasattr(strarr, "to_numpy"):
@@ -450,44 +493,55 @@ def pd_cat_inf(  # pylint: disable=too-many-locals
             else:
                 strarr = np.asarray(strarr, dtype=object)
 
-        lenarr = np.vectorize(len)
-        offsets = np.cumsum(
-            np.concatenate([np.array([0], dtype=np.int64), lenarr(strarr)])
-        )
-        if strarr.dtype.kind == "S":
-            str_list = [s.decode("utf-8") for s in strarr.tolist()]
+        if strarr.size == 0:
+            lengths = np.empty(0, dtype=np.int64)
+            offsets = _arrow_string_offsets(lengths)
+            values = b""
         else:
-            str_list = [str(s) for s in strarr.tolist()]
-        values = "".join(str_list)
-        assert "\0" not in values  # arrow string array doesn't need null terminal
-        return offsets.astype(np.int32), values
+            inferred = infer_dtype(strarr, skipna=False)
+            values_list = strarr.tolist()
+            if inferred == "string":
+                encoded = [value.encode("utf-8") for value in values_list]
+            elif inferred == "bytes":
+                encoded = values_list
+            else:
+                raise TypeError(
+                    "Category index must contain only values of the same type, "
+                    "either string or integer. "
+                    f"Got values of type `{inferred}`."
+                )
+            lengths = np.fromiter(
+                (len(value) for value in encoded),
+                dtype=np.int64,
+                count=strarr.size,
+            )
+            offsets = _arrow_string_offsets(lengths)
+            values = b"".join(encoded)
+
+        if b"\0" in values:
+            warnings.warn(
+                (
+                    "Found embedded NUL (\\0) characters in string categories. "
+                    "Arrow used to strip these characters, but they are now preserved."
+                ),
+                UserWarning,
+            )
+        return offsets, values
 
     # String index type
     name_offsets, name_values = npstr_to_arrow_strarr(cats.values)
-    name_offsets, _ = _ensure_np_dtype(name_offsets, np.int32)
     joffsets = array_interface_dict(name_offsets)
-    bvalues = name_values.encode("utf-8")
-
-    ptr = ctypes.c_void_p.from_buffer(ctypes.c_char_p(bvalues)).value
-    assert ptr is not None
-
-    jvalues: ArrayInf = {
-        "data": (ptr, True),
-        "typestr": "|i1",
-        "shape": (len(name_values),),
-        "strides": None,
-        "version": 3,
-        "mask": None,
-    }
+    name_values_np = np.frombuffer(name_values, dtype=np.uint8)
+    jvalues = array_interface_dict(name_values_np)
     jnames: StringArray = {"offsets": joffsets, "values": jvalues}
 
-    code_values = codes.values
+    code_values = cast(np.ndarray, codes.values)
     jcodes = array_interface_dict(code_values)
 
     buf = (
         name_offsets,
         name_values,
-        bvalues,
+        name_values_np,
         code_values,
     )  # store temporary values
     return jnames, jcodes, buf
@@ -509,189 +563,65 @@ def check_cudf_meta(data: _CudaArrayLikeArg, field: str) -> None:
         raise ValueError(f"Missing value is not allowed for: {field}")
 
 
-class ArrowSchema(ctypes.Structure):
-    """The Schema type from arrow C array."""
+def _cudf_str_cat_inf(cats: CudfCatIndex) -> Tuple[CudaStringArray, Tuple]:
+    """String category index path for :py:func:`cudf_cat_inf`."""
+    import pylibcudf as plc  # pylint: disable=import-outside-toplevel
 
-    _fields_ = [
-        ("format", ctypes.c_char_p),
-        ("name", ctypes.c_char_p),
-        ("metadata", ctypes.c_char_p),
-        ("flags", ctypes.c_int64),
-        ("n_children", ctypes.c_int64),
-        ("children", ctypes.POINTER(ctypes.c_void_p)),
-        ("dictionary", ctypes.c_void_p),
-        ("release", ctypes.c_void_p),
-        ("private_data", ctypes.c_void_p),
-    ]
+    # pylint: disable=protected-access
+    plc_col = cats._column.to_pylibcudf()
+    if plc_col.type().id() != plc.TypeId.STRING:
+        raise TypeError(
+            "Unexpected type for category index. It's neither numeric nor string."
+        )
+    # Categories should not have missing values nor a non-zero logical offset.
+    assert plc_col.null_count() == 0
+    assert plc_col.offset() == 0
 
+    off_child = plc_col.children()[0]  # offsets
+    if off_child.type().id() == plc.TypeId.INT64:
+        last_offset = cast(
+            int, plc.copying.get_element(off_child, off_child.size() - 1).to_py()
+        )
+        _check_arrow_string_offsets(last_offset)
+        off_child = plc.unary.cast(off_child, plc.DataType(plc.TypeId.INT32))
+    assert off_child.type().id() == plc.TypeId.INT32, "Expected INT32 string offsets."
 
-class ArrowArray(ctypes.Structure):
-    """The Array type from arrow C array."""
-
-
-ArrowArray._fields_ = [  # pylint: disable=protected-access
-    ("length", ctypes.c_int64),
-    ("null_count", ctypes.c_int64),
-    ("offset", ctypes.c_int64),
-    ("n_buffers", ctypes.c_int64),
-    ("n_children", ctypes.c_int64),
-    ("buffers", ctypes.POINTER(ctypes.c_void_p)),
-    ("children", ctypes.POINTER(ctypes.POINTER(ArrowArray))),
-    ("dictionary", ctypes.POINTER(ArrowArray)),
-    ("release", ctypes.c_void_p),
-    ("private_data", ctypes.c_void_p),
-]
-
-
-class ArrowDeviceArray(ctypes.Structure):
-    """The Array type from arrow C device array."""
-
-    _fields_ = [
-        ("array", ArrowArray),
-        ("device_id", ctypes.c_int64),
-        ("device_type", ctypes.c_int32),
-        ("sync_event", ctypes.c_void_p),
-        ("reserved", ctypes.c_int64 * 3),
-    ]
-
-
-PyCapsule_GetName = ctypes.pythonapi.PyCapsule_GetName
-PyCapsule_GetName.restype = ctypes.c_char_p
-PyCapsule_GetName.argtypes = [ctypes.py_object]
-
-
-PyCapsule_GetPointer = ctypes.pythonapi.PyCapsule_GetPointer
-PyCapsule_GetPointer.restype = ctypes.c_void_p
-PyCapsule_GetPointer.argtypes = [ctypes.py_object, ctypes.c_char_p]
-
-
-def wait_event(event_hdl: int) -> None:
-    """Wait for CUDA event exported by arrow."""
-    # cuda-python is a dependency of cuDF.
-    from cuda.bindings import runtime as cudart
-
-    event = ctypes.cast(event_hdl, ctypes.POINTER(ctypes.c_int64))
-    (status,) = cudart.cudaStreamWaitEvent(
+    # String category index in arrow format
+    jdata: CudaArrayInf = _arrow_buf_inf(
+        plc_col.data().__cuda_array_interface__["data"][0],
+        "|u1",
+        0,
         STREAM_PER_THREAD,
-        event.contents.value,
-        cudart.cudaEventWaitDefault,
     )
-    if status != cudart.cudaError_t.cudaSuccess:
-        _, msg = cudart.cudaGetErrorString(status)
-        raise ValueError(msg)
+    joffset: CudaArrayInf = _arrow_buf_inf(
+        off_child.data().__cuda_array_interface__["data"][0],
+        "<i4",
+        off_child.size(),
+        STREAM_PER_THREAD,
+    )
+    jnames: CudaStringArray = {"offsets": joffset, "values": jdata}
+    # Keep both the string data and any converted offsets alive.
+    return jnames, (plc_col, off_child)
 
 
-def cudf_cat_inf(  # pylint: disable=too-many-locals
-    cats: DfCatAccessor, codes: "pd.Series"
+def cudf_cat_inf(
+    cats: CudfCatIndex, codes: _CudaArrayLikeArg
 ) -> Tuple[Union[CudaArrayInf, CudaStringArray], ArrayInf, Tuple]:
     """Obtain the cuda array interface for cuDF categories."""
-    cp = import_cupy()
-    is_num_idx = cp.issubdtype(cats.dtype, cp.floating) or cp.issubdtype(
-        cats.dtype, cp.integer
-    )
-    if is_num_idx:
+    cudf = import_cudf()
+
+    if cudf.api.types.is_integer_dtype(cats.dtype) or cudf.api.types.is_float_dtype(
+        cats.dtype
+    ):
         cats_ainf = cuda_array_interface_dict(cats)
         codes_ainf = cuda_array_interface_dict(codes)
         return cats_ainf, codes_ainf, (cats, codes)
 
-    # pylint: disable=protected-access
-    # cuDF 2.0+ removed __arrow_c_device_array__(), use direct column access instead
-    col = cats._column
-    
-    # Try new cuDF 2.0+ API first (direct access to children and base_data)
-    if hasattr(col, 'children') and len(col.children) > 0:
-        # cuDF 2.0+: StringColumn.children[0] is offsets, .base_data is string data
-        offsets_col = col.children[0]
-        
-        # Get offsets via __cuda_array_interface__
-        if not hasattr(offsets_col, '__cuda_array_interface__'):
-            raise TypeError("cuDF string column offsets do not expose __cuda_array_interface__")
-        
-        offsets_cai = offsets_col.__cuda_array_interface__
-        joffset: CudaArrayInf = {
-            "version": offsets_cai.get("version", 0),
-            "data": offsets_cai["data"],
-            "shape": offsets_cai["shape"],
-            "typestr": offsets_cai["typestr"],
-            "stream": STREAM_PER_THREAD,
-        }
-        if "strides" in offsets_cai and offsets_cai["strides"] is not None:
-            joffset["strides"] = offsets_cai["strides"]
-        
-        # Get string data via __cuda_array_interface__
-        if not hasattr(col, 'base_data'):
-            raise TypeError("cuDF string column does not expose base_data")
-        
-        data_cai = col.base_data.__cuda_array_interface__
-        jdata: CudaArrayInf = {
-            "version": data_cai.get("version", 0),
-            "data": data_cai["data"],
-            # C++ code expects shape=(0,) for GPU string data (size unknown, will be inferred from offsets)
-            "shape": (0,),
-            # C++ expects "|i1" (signed int8) for string data, cuDF gives "|u1" (unsigned int8)
-            "typestr": "|i1",
-            "stream": STREAM_PER_THREAD,
-        }
-        if "strides" in data_cai and data_cai["strides"] is not None:
-            jdata["strides"] = data_cai["strides"]
-        
-        jnames: CudaStringArray = {
-            "offsets": joffset,
-            "values": jdata,
-        }
-        
-        jcodes = cuda_array_interface_dict(codes)
-        return jnames, jcodes, (col,)
-    
-    # Fallback to old cuDF < 2.0 API (pylibcudf + Arrow C Device interface)
-    arrow_col = col.to_pylibcudf(mode="read")
-    # Tuple[types.CapsuleType, types.CapsuleType]
-    schema, array = arrow_col.__arrow_c_device_array__()
-
-    array_ptr = PyCapsule_GetPointer(array, PyCapsule_GetName(array))
-    schema_ptr = PyCapsule_GetPointer(schema, PyCapsule_GetName(schema))
-
-    # Cast to arrow array
-    arrow_device_array = ctypes.cast(
-        array_ptr, ctypes.POINTER(ArrowDeviceArray)
-    ).contents
-    wait_event(arrow_device_array.sync_event)
-    assert arrow_device_array.device_type == 2  # 2 is CUDA
-
-    arrow_array = arrow_device_array.array
-    mask, offset, data = (
-        arrow_array.buffers[0],
-        arrow_array.buffers[1],
-        arrow_array.buffers[2],
-    )
-    # Categories should not have missing values.
-    assert mask is None
-    assert arrow_array.n_children == 0
-    assert arrow_array.n_buffers == 3
-    assert arrow_array.offset == 0
-
-    # Cast to ArrowSchema
-    arrow_schema = ctypes.cast(schema_ptr, ctypes.POINTER(ArrowSchema)).contents
-    assert arrow_schema.format in (b"u", b"U", b"vu")  # utf8, large utf8
-    if arrow_schema.format in (b"u", b"vu"):
-        joffset: CudaArrayInf = _arrow_buf_inf(
-            offset, "<i4", arrow_array.length + 1, STREAM_PER_THREAD
-        )
-    elif arrow_schema.format == b"U":
-        raise TypeError("Large string for category index (names) is not supported.")
-    else:
-        raise TypeError(
-            "Unexpected type for category index. It's neither numeric nor string."
-        )
-    # 0 size for unknown
-    jdata: CudaArrayInf = _arrow_buf_inf(data, "|i1", 0, STREAM_PER_THREAD)
-    jnames: CudaStringArray = {
-        "offsets": joffset,
-        "values": jdata,
-    }
-
+    jnames, buf = _cudf_str_cat_inf(cats)
     jcodes = cuda_array_interface_dict(codes)
-    return jnames, jcodes, (arrow_col,)
+    # The categorical accessor can allocate new codes, which must outlive the
+    # array interface along with their validity mask.
+    return jnames, jcodes, buf + (codes,)
 
 
 class Categories:

@@ -1,5 +1,5 @@
 /**
- * Copyright 2018-2025, XGBoost Contributors
+ * Copyright 2018-2026, XGBoost Contributors
  */
 #include <gtest/gtest.h>
 #include <xgboost/gradient.h>  // for GradientContainer
@@ -33,11 +33,9 @@ TEST(Updater, Refresh) {
                                              ctx.Device()};
 
   std::shared_ptr<DMatrix> p_dmat{
-    RandomDataGenerator{kRows, kCols, 0.4f}.Seed(3).GenerateDMatrix()};
+      RandomDataGenerator{kRows, kCols, 0.4f}.Seed(3).GenerateDMatrix()};
   std::vector<std::pair<std::string, std::string>> cfg{
-      {"reg_alpha", "0.0"},
-      {"num_feature", std::to_string(kCols)},
-      {"reg_lambda", "1"}};
+      {"reg_alpha", "0.0"}, {"num_feature", std::to_string(kCols)}, {"reg_lambda", "1"}};
 
   RegTree tree = RegTree{1u, kCols};
   std::vector<RegTree*> trees{&tree};
@@ -45,15 +43,14 @@ TEST(Updater, Refresh) {
   ObjInfo task{ObjInfo::kRegression};
   std::unique_ptr<TreeUpdater> refresher(TreeUpdater::Create("refresh", &ctx, &task));
 
-  tree.ExpandNode(0, 2, 0.2f, false, 0.0, 0.2f, 0.8f, 0.0f, 0.0f,
-                  /*left_sum=*/0.0f, /*right_sum=*/0.0f);
+  tree.Expand({{0, 2, 0.2f, false}, {0.0, 0.0f}, {0.2f, 0.0f}, {0.8f, 0.0f}, 0.0f});
   int cleft = tree[0].LeftChild();
   int cright = tree[0].RightChild();
 
   tree.Stat(cleft).base_weight = 1.2;
   tree.Stat(cright).base_weight = 1.3;
 
-  std::vector<HostDeviceVector<bst_node_t>> position;
+  std::vector<HostDeviceVector<bst_node_t>> position(trees.size());
   tree::TrainParam param;
   param.UpdateAllowUnknown(cfg);
 
@@ -61,7 +58,7 @@ TEST(Updater, Refresh) {
 
   bst_float constexpr kEps = 1e-6;
   ASSERT_NEAR(-0.183392, tree[cright].LeafValue(), kEps);
-  ASSERT_NEAR(-0.224489, tree.Stat(0).loss_chg, kEps);
+  ASSERT_NEAR(-0.167978, tree.Stat(0).loss_chg, kEps);
   ASSERT_NEAR(0, tree.Stat(cleft).loss_chg, kEps);
   ASSERT_NEAR(0, tree.Stat(1).loss_chg, kEps);
   ASSERT_NEAR(0, tree.Stat(2).loss_chg, kEps);

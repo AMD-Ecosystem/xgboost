@@ -1,44 +1,49 @@
 /**
- * Copyright 2021-2025, XGBoost Contributors
+ * Copyright 2021-2026, XGBoost Contributors
  */
 #include <thrust/copy.h>     // for copy
 #include <thrust/logical.h>  // for any_of
 #include <thrust/scan.h>
 
 #include <cassert>
-
-#if defined(XGBOOST_USE_CUDA)
-#include <cub/cub.cuh>  // NOLINT
-#elif defined(XGBOOST_USE_HIP)
+#if defined(XGBOOST_USE_HIP)
 #include <hipcub/hipcub.hpp>  // NOLINT
+// HIP: no libcu++; map cuda::std onto std (std::pair/tuple are constexpr, so device-callable).
+namespace cuda { namespace std { using namespace ::std; } }
+#else
+#include <cuda/std/tuple>    // for tuple, get, tie
+#include <cuda/std/utility>  // for pair
 #endif
-
+#include <functional>        // for equal_to
 #include <limits>
 #include <memory>
 #include <tuple>
 #include <utility>
 
 #include "../collective/allreduce.h"
-#include "../common/algorithm.cuh"        // SegmentedArgSort, InclusiveScan
+#include "../common/algorithm.cuh"    // SegmentedArgSort, InclusiveScan
+#include "../common/cuda_compat.cuh"  // for CUDA compatibility
+#include "../common/kernel.h"
 #include "../common/optional_weight.h"    // OptionalWeights
 #include "../common/threading_utils.cuh"  // UnravelTrapeziodIdx,SegmentedTrapezoidThreads
 #include "auc.h"
 #include "xgboost/data.h"
 #include "xgboost/span.h"
 
-namespace xgboost {
-namespace metric {
+namespace xgboost::metric {
 // tag the this file, used by force static link later.
 DMLC_REGISTRY_FILE_TAG(auc_gpu);
+}  // namespace xgboost::metric
 
+namespace xgboost::metric::cuda_impl {
 namespace {
 // Pair of FP/TP
-using Pair = thrust::pair<double, double>;
+using Pair = cuda::std::pair<double, double>;
 
-template <typename T, typename U, typename P = thrust::pair<T, U>>
+template <typename T, typename U, typename P = cuda::std::pair<T, U>>
 struct PairPlus {
   XGBOOST_DEVICE P operator()(P const &l, P const &r) const {
-    return thrust::make_pair(l.first + r.first, l.second + r.second);
+    return cuda::std::make_pair(l.first + r.first, l.second + r.second);
   }
 };
 }  // namespace
@@ -55,7 +60,7 @@ struct DeviceAUCCache {
   dh::device_vector<Pair> neg_pos;
   // index of unique prediction values.
   dh::device_vector<size_t> unique_idx;
-  // p^T: transposed prediction matrix, used by MultiClassAUC
+  // p^T: transposed prediction matrix, used by multi-output AUC.
   dh::device_vector<float> predts_t;
 
   void Init(common::Span<float const> predts, bool is_multi) {
@@ -64,16 +69,16 @@ struct DeviceAUCCache {
       fptp.resize(sorted_idx.size());
       unique_idx.resize(sorted_idx.size());
       neg_pos.resize(sorted_idx.size());
-      if (is_multi) {
-        predts_t.resize(sorted_idx.size());
-      }
+    }
+    if (is_multi && predts_t.size() != predts.size()) {
+      predts_t.resize(predts.size());
     }
   }
 };
 
 template <bool is_multi>
 void InitCacheOnce(common::Span<float const> predts, std::shared_ptr<DeviceAUCCache> *p_cache) {
-  auto& cache = *p_cache;
+  auto &cache = *p_cache;
   if (!cache) {
     cache.reset(new DeviceAUCCache);
   }
@@ -90,11 +95,10 @@ void InitCacheOnce(common::Span<float const> predts, std::shared_ptr<DeviceAUCCa
  * - Reduce the scan array into 1 AUC value.
  */
 template <typename Fn>
-std::tuple<double, double, double> GPUBinaryAUC(Context const *ctx,
-                                                common::Span<float const> predts,
-                                                MetaInfo const &info,
-                                                common::Span<size_t const> d_sorted_idx, Fn area_fn,
-                                                std::shared_ptr<DeviceAUCCache> cache) {
+std::tuple<double, double, double> BinaryAUC(Context const *ctx, common::Span<float const> predts,
+                                             MetaInfo const &info,
+                                             common::Span<size_t const> d_sorted_idx, Fn area_fn,
+                                             std::shared_ptr<DeviceAUCCache> cache) {
   auto labels = info.labels.View(ctx->Device());
   auto weights = info.weights_.ConstDeviceSpan();
   dh::safe_cuda(cudaSetDevice(ctx->Ordinal()));
@@ -106,7 +110,7 @@ std::tuple<double, double, double> GPUBinaryAUC(Context const *ctx,
    * Linear scan
    */
   auto get_weight = common::OptionalWeights{weights};
-  auto get_fp_tp = [=]XGBOOST_DEVICE(size_t i) {
+  auto get_fp_tp = [=] XGBOOST_DEVICE(size_t i) {
     size_t idx = d_sorted_idx[i];
 
     float label = labels(idx);
@@ -115,7 +119,7 @@ std::tuple<double, double, double> GPUBinaryAUC(Context const *ctx,
     float fp = (1.0 - label) * w;
     float tp = label * w;
 
-    return thrust::make_pair(fp, tp);
+    return cuda::std::make_pair(fp, tp);
   };  // NOLINT
   auto d_fptp = dh::ToSpan(cache->fptp);
   dh::LaunchN(d_sorted_idx.size(), ctx->CUDACtx()->Stream(),
@@ -125,9 +129,8 @@ std::tuple<double, double, double> GPUBinaryAUC(Context const *ctx,
   dh::Iota(d_unique_idx, ctx->CUDACtx()->Stream());
 
   auto uni_key = dh::MakeTransformIterator<float>(
-      thrust::make_counting_iterator(0),
+      dh::make_counting_iterator(0),
       [=] XGBOOST_DEVICE(size_t i) { return predts[d_sorted_idx[i]]; });
-
   auto end_unique = thrust::unique_by_key_copy(
       ctx->CUDACtx()->TP(), uni_key, uni_key + d_sorted_idx.size(), dh::tbegin(d_unique_idx),
       thrust::make_discard_iterator(), dh::tbegin(d_unique_idx));
@@ -155,16 +158,16 @@ std::tuple<double, double, double> GPUBinaryAUC(Context const *ctx,
   });
 
   auto in = dh::MakeTransformIterator<double>(
-      thrust::make_counting_iterator(0), [=] XGBOOST_DEVICE(size_t i) {
+      dh::make_counting_iterator(0), [=] XGBOOST_DEVICE(size_t i) {
         double fp, tp;
         double fp_prev, tp_prev;
         if (i == 0) {
           // handle the last element
-          thrust::tie(fp, tp) = d_fptp.back();
-          thrust::tie(fp_prev, tp_prev) = d_neg_pos[d_unique_idx.back()];
+          cuda::std::tie(fp, tp) = d_fptp.back();
+          cuda::std::tie(fp_prev, tp_prev) = d_neg_pos[d_unique_idx.back()];
         } else {
-          thrust::tie(fp, tp) = d_fptp[d_unique_idx[i] - 1];
-          thrust::tie(fp_prev, tp_prev) = d_neg_pos[d_unique_idx[i - 1]];
+          cuda::std::tie(fp, tp) = d_fptp[d_unique_idx[i] - 1];
+          cuda::std::tie(fp_prev, tp_prev) = d_neg_pos[d_unique_idx[i - 1]];
         }
         return area_fn(fp_prev, fp, tp_prev, tp);
       });
@@ -174,10 +177,10 @@ std::tuple<double, double, double> GPUBinaryAUC(Context const *ctx,
   return std::make_tuple(last.first, last.second, auc);
 }
 
-std::tuple<double, double, double> GPUBinaryROCAUC(Context const *ctx,
-                                                   common::Span<float const> predts,
-                                                   MetaInfo const &info,
-                                                   std::shared_ptr<DeviceAUCCache> *p_cache) {
+std::tuple<double, double, double> BinaryROCAUC(Context const *ctx,
+                                                common::Span<float const> predts,
+                                                MetaInfo const &info,
+                                                std::shared_ptr<DeviceAUCCache> *p_cache) {
   auto &cache = *p_cache;
   InitCacheOnce<false>(predts, p_cache);
 
@@ -187,7 +190,7 @@ std::tuple<double, double, double> GPUBinaryROCAUC(Context const *ctx,
   auto d_sorted_idx = dh::ToSpan(cache->sorted_idx);
   common::ArgSort<false>(ctx, predts, d_sorted_idx);
   // Create lambda to avoid pass function pointer.
-  return GPUBinaryAUC(
+  return BinaryAUC(
       ctx, predts, info, d_sorted_idx,
       [] XGBOOST_DEVICE(double x0, double x1, double y0, double y1) -> double {
         return TrapezoidArea(x0, x1, y0, y1);
@@ -195,8 +198,7 @@ std::tuple<double, double, double> GPUBinaryROCAUC(Context const *ctx,
       cache);
 }
 
-void Transpose(common::Span<float const> in, common::Span<float> out, size_t m,
-               size_t n) {
+void Transpose(common::Span<float const> in, common::Span<float> out, size_t m, size_t n) {
   CHECK_EQ(in.size(), out.size());
   CHECK_EQ(in.size(), m * n);
   dh::LaunchN(in.size(), [=] XGBOOST_DEVICE(size_t i) {
@@ -207,33 +209,32 @@ void Transpose(common::Span<float const> in, common::Span<float> out, size_t m,
   });
 }
 
-double ScaleClasses(Context const *ctx, bool is_column_split, common::Span<double> results,
-                    common::Span<double> local_area, common::Span<double> tp,
-                    common::Span<double> auc, size_t n_classes) {
-  // With vertical federated learning, only the root has label, other parties are not
-  // evaluation metrics.
-  if (collective::IsDistributed() && !(is_column_split && collective::IsFederated())) {
+double ScaleOutputs(Context const *ctx, bool, common::Span<double> results,
+                    common::Span<double> local_area, common::Span<double> output_weights,
+                    common::Span<double> auc, std::size_t n_targets) {
+  if (collective::IsDistributed()) {
     std::int32_t device = dh::CurrentDevice();
     CHECK_EQ(dh::CudaGetPointerDevice(results.data()), device);
     auto rc = collective::Allreduce(
         ctx, linalg::MakeVec(results.data(), results.size(), ctx->Device()), collective::Op::kSum);
+    collective::SafeColl(rc);
   }
-  auto reduce_in = dh::MakeTransformIterator<Pair>(
-      thrust::make_counting_iterator(0), [=] XGBOOST_DEVICE(size_t i) {
+  auto reduce_in =
+      dh::MakeTransformIterator<Pair>(dh::make_counting_iterator(0), [=] XGBOOST_DEVICE(size_t i) {
         if (local_area[i] > 0) {
-          return thrust::make_pair(auc[i] / local_area[i] * tp[i], tp[i]);
+          return cuda::std::make_pair(auc[i] / local_area[i] * output_weights[i],
+                                      output_weights[i]);
         }
-        return thrust::make_pair(std::numeric_limits<double>::quiet_NaN(), 0.0);
+        return cuda::std::make_pair(std::numeric_limits<double>::quiet_NaN(), 0.0);
       });
 
-  double tp_sum;
+  double weight_sum;
   double auc_sum;
-
-  thrust::tie(auc_sum, tp_sum) =
-      thrust::reduce(ctx->CUDACtx()->CTP(), reduce_in, reduce_in + n_classes, Pair{0.0, 0.0},
+  cuda::std::tie(auc_sum, weight_sum) =
+      thrust::reduce(ctx->CUDACtx()->CTP(), reduce_in, reduce_in + n_targets, Pair{0.0, 0.0},
                      PairPlus<double, double>{});
-  if (tp_sum != 0 && !std::isnan(auc_sum)) {
-    auc_sum /= tp_sum;
+  if (weight_sum != 0 && !std::isnan(auc_sum)) {
+    auc_sum /= weight_sum;
   } else {
     return std::numeric_limits<double>::quiet_NaN();
   }
@@ -246,31 +247,31 @@ double ScaleClasses(Context const *ctx, bool is_column_split, common::Span<doubl
  */
 template <typename Fn>
 void SegmentedFPTP(Context const *ctx, common::Span<Pair> d_fptp, Fn segment_id) {
-  using Triple = thrust::tuple<uint32_t, double, double>;
+  using Triple = cuda::std::tuple<uint32_t, double, double>;
   // expand to tuple to include idx
   auto fptp_it_in = dh::MakeTransformIterator<Triple>(
-      thrust::make_counting_iterator(0), [=] XGBOOST_DEVICE(size_t i) {
-        return thrust::make_tuple(i, d_fptp[i].first, d_fptp[i].second);
+      dh::make_counting_iterator(0), [=] XGBOOST_DEVICE(size_t i) {
+        return cuda::std::make_tuple(i, d_fptp[i].first, d_fptp[i].second);
       });
   // shrink down to pair
   auto fptp_it_out = thrust::make_transform_output_iterator(
       dh::TypedDiscard<Triple>{}, [d_fptp] XGBOOST_DEVICE(Triple const &t) {
-        d_fptp[thrust::get<0>(t)] =
-            thrust::make_pair(thrust::get<1>(t), thrust::get<2>(t));
+        d_fptp[cuda::std::get<0>(t)] =
+            cuda::std::make_pair(cuda::std::get<1>(t), cuda::std::get<2>(t));
         return t;
       });
   common::InclusiveScan(
       ctx, fptp_it_in, fptp_it_out,
       [=] XGBOOST_DEVICE(Triple const &l, Triple const &r) {
-        uint32_t l_gid = segment_id(thrust::get<0>(l));
-        uint32_t r_gid = segment_id(thrust::get<0>(r));
+        uint32_t l_gid = segment_id(cuda::std::get<0>(l));
+        uint32_t r_gid = segment_id(cuda::std::get<0>(r));
         if (l_gid != r_gid) {
           return r;
         }
 
-        return Triple(thrust::get<0>(r),
-                      thrust::get<1>(l) + thrust::get<1>(r),   // fp
-                      thrust::get<2>(l) + thrust::get<2>(r));  // tp
+        return Triple(cuda::std::get<0>(r),
+                      cuda::std::get<1>(l) + cuda::std::get<1>(r),   // fp
+                      cuda::std::get<2>(l) + cuda::std::get<2>(r));  // tp
       },
       d_fptp.size());
 }
@@ -286,24 +287,24 @@ void SegmentedReduceAUC(Context const *ctx, common::Span<size_t const> d_unique_
                         common::Span<double> d_auc) {
   auto d_fptp = dh::ToSpan(cache->fptp);
   auto d_neg_pos = dh::ToSpan(cache->neg_pos);
-  auto key_in = dh::MakeTransformIterator<uint32_t>(
-      thrust::make_counting_iterator(0), [=] XGBOOST_DEVICE(size_t i) {
-        size_t class_id = segment_id(d_unique_idx[i]);
-        return class_id;
-      });
+  auto key_in = dh::MakeTransformIterator<uint32_t>(dh::make_counting_iterator(0),
+                                                    [=] XGBOOST_DEVICE(size_t i) {
+                                                      size_t class_id = segment_id(d_unique_idx[i]);
+                                                      return class_id;
+                                                    });
   auto val_in = dh::MakeTransformIterator<double>(
-      thrust::make_counting_iterator(0), [=] XGBOOST_DEVICE(size_t i) {
+      dh::make_counting_iterator(0), [=] XGBOOST_DEVICE(size_t i) {
         size_t class_id = segment_id(d_unique_idx[i]);
 
         double fp, tp, fp_prev, tp_prev;
         if (i == d_unique_class_ptr[class_id]) {
           // first item is ignored, we use this thread to calculate the last item
-          thrust::tie(fp, tp) = d_fptp[common::LastOf(class_id, d_class_ptr)];
-          thrust::tie(fp_prev, tp_prev) =
+          cuda::std::tie(fp, tp) = d_fptp[common::LastOf(class_id, d_class_ptr)];
+          cuda::std::tie(fp_prev, tp_prev) =
               d_neg_pos[d_unique_idx[common::LastOf(class_id, d_unique_class_ptr)]];
         } else {
-          thrust::tie(fp, tp) = d_fptp[d_unique_idx[i] - 1];
-          thrust::tie(fp_prev, tp_prev) = d_neg_pos[d_unique_idx[i - 1]];
+          cuda::std::tie(fp, tp) = d_fptp[d_unique_idx[i] - 1];
+          cuda::std::tie(fp_prev, tp_prev) = d_neg_pos[d_unique_idx[i - 1]];
         }
         double auc = area_fn(fp_prev, fp, tp_prev, tp, class_id);
         return auc;
@@ -313,19 +314,19 @@ void SegmentedReduceAUC(Context const *ctx, common::Span<size_t const> d_unique_
 }
 
 /**
- * MultiClass implementation is similar to binary classification, except we need to split
- * up each class in all kernels.
+ * Multi-output implementation is similar to binary classification, except we need to split
+ * up each output in all kernels.
  */
-template <bool scale, typename Fn>
-double GPUMultiClassAUCOVR(Context const *ctx, MetaInfo const &info,
-                           common::Span<uint32_t> d_class_ptr, size_t n_classes,
-                           std::shared_ptr<DeviceAUCCache> cache, Fn area_fn) {
+template <bool is_roc, typename Fn>
+double MultiAUC(Context const *ctx, MetaInfo const &info, common::Span<uint32_t> d_output_ptr,
+                std::size_t n_targets, MultiAUCType type, std::shared_ptr<DeviceAUCCache> cache,
+                Fn area_fn) {
   dh::safe_cuda(cudaSetDevice(ctx->Ordinal()));
   /**
    * Sorted idx
    */
   auto d_predts_t = dh::ToSpan(cache->predts_t);
-  // Index is sorted within class.
+  // Index is sorted within output.
   auto d_sorted_idx = dh::ToSpan(cache->sorted_idx);
 
   auto labels = info.labels.View(ctx->Device());
@@ -334,153 +335,145 @@ double GPUMultiClassAUCOVR(Context const *ctx, MetaInfo const &info,
   size_t n_samples = labels.Shape(0);
 
   if (n_samples == 0) {
-    dh::TemporaryArray<double> resutls(n_classes * 4, 0.0f);
-    auto d_results = dh::ToSpan(resutls);
-    dh::LaunchN(n_classes * 4, [=] XGBOOST_DEVICE(size_t i) { d_results[i] = 0.0f; });
-    auto local_area = d_results.subspan(0, n_classes);
-    auto tp = d_results.subspan(2 * n_classes, n_classes);
-    auto auc = d_results.subspan(3 * n_classes, n_classes);
-    return ScaleClasses(ctx, info.IsColumnSplit(), d_results, local_area, tp, auc, n_classes);
+    dh::TemporaryArray<double> results(n_targets * 4, 0.0f);
+    auto d_results = dh::ToSpan(results);
+    dh::LaunchN(n_targets * 4, [=] XGBOOST_DEVICE(size_t i) { d_results[i] = 0.0f; });
+    auto local_area = d_results.subspan(0, n_targets);
+    auto output_weights = d_results.subspan(2 * n_targets, n_targets);
+    auto auc = d_results.subspan(3 * n_targets, n_targets);
+    return ScaleOutputs(ctx, false, d_results, local_area, output_weights, auc, n_targets);
   }
 
   /**
    * Linear scan
    */
-  dh::caching_device_vector<double> d_auc(n_classes, 0);
+  dh::caching_device_vector<double> d_auc(n_targets, 0);
   auto get_weight = common::OptionalWeights{weights};
   auto d_fptp = dh::ToSpan(cache->fptp);
-  auto get_fp_tp = [=]XGBOOST_DEVICE(size_t i) {
+  auto get_fp_tp = [=] XGBOOST_DEVICE(size_t i) {
     size_t idx = d_sorted_idx[i];
 
-    size_t class_id = i / n_samples;
-    // labels is a vector of size n_samples.
-    float label = labels(idx % n_samples) == class_id;
-
-    float w = get_weight[d_sorted_idx[i] % n_samples];
+    size_t output_id = i / n_samples;
+    size_t ridx = idx % n_samples;
+    float label =
+        type == MultiAUCType::kMultiClass ? labels(ridx) == output_id : labels(ridx, output_id);
+    float w = get_weight[ridx];
     float fp = (1.0 - label) * w;
     float tp = label * w;
-    return thrust::make_pair(fp, tp);
+    return cuda::std::make_pair(fp, tp);
   };  // NOLINT
-  dh::LaunchN(d_sorted_idx.size(),
-              [=] XGBOOST_DEVICE(size_t i) { d_fptp[i] = get_fp_tp(i); });
+  dh::LaunchN(d_sorted_idx.size(), [=] XGBOOST_DEVICE(size_t i) { d_fptp[i] = get_fp_tp(i); });
 
   /**
    *  Handle duplicated predictions
    */
   auto d_unique_idx = dh::ToSpan(cache->unique_idx);
   dh::Iota(d_unique_idx, ctx->CUDACtx()->Stream());
-  auto uni_key = dh::MakeTransformIterator<thrust::pair<uint32_t, float>>(
-      thrust::make_counting_iterator(0), [=] XGBOOST_DEVICE(size_t i) {
-        uint32_t class_id = i / n_samples;
+  auto uni_key = dh::MakeTransformIterator<cuda::std::pair<std::uint32_t, float>>(
+      dh::make_counting_iterator(0), [=] XGBOOST_DEVICE(size_t i) {
+        uint32_t output_id = i / n_samples;
         float predt = d_predts_t[d_sorted_idx[i]];
-        return thrust::make_pair(class_id, predt);
+        return cuda::std::make_pair(output_id, predt);
       });
 
   // unique values are sparse, so we need a CSR style indptr
-  dh::TemporaryArray<uint32_t> unique_class_ptr(d_class_ptr.size());
-  auto d_unique_class_ptr = dh::ToSpan(unique_class_ptr);
-
+  dh::TemporaryArray<uint32_t> unique_output_ptr(d_output_ptr.size());
+  auto d_unique_output_ptr = dh::ToSpan(unique_output_ptr);
   auto n_uniques = dh::SegmentedUniqueByKey(
-      ctx->CUDACtx()->TP(),
-      dh::tbegin(d_class_ptr),
-      dh::tend(d_class_ptr),
-      uni_key,
-      uni_key + d_sorted_idx.size(),
-      dh::tbegin(d_unique_idx),
-      d_unique_class_ptr.data(),
-      dh::tbegin(d_unique_idx),
-      thrust::equal_to<thrust::pair<uint32_t, float>>{});
-
+      ctx->CUDACtx()->TP(), dh::tbegin(d_output_ptr), dh::tend(d_output_ptr), uni_key,
+      uni_key + d_sorted_idx.size(), dh::tbegin(d_unique_idx), d_unique_output_ptr.data(),
+      dh::tbegin(d_unique_idx), std::equal_to<cuda::std::pair<uint32_t, float>>{});
   d_unique_idx = d_unique_idx.subspan(0, n_uniques);
 
-  auto get_class_id = [=] XGBOOST_DEVICE(size_t idx) { return idx / n_samples; };
-  SegmentedFPTP(ctx, d_fptp, get_class_id);
+  auto get_output_id = [=] XGBOOST_DEVICE(size_t idx) {
+    return idx / n_samples;
+  };
+  SegmentedFPTP(ctx, d_fptp, get_output_id);
 
   // scatter unique FP_PREV/TP_PREV values
   auto d_neg_pos = dh::ToSpan(cache->neg_pos);
-  // When dataset is not empty, each class must have at least 1 (unique) sample
+  // When dataset is not empty, each output must have at least 1 (unique) sample
   // prediction, so no need to handle special case.
   dh::LaunchN(d_unique_idx.size(), ctx->CUDACtx()->Stream(), [=] XGBOOST_DEVICE(size_t i) {
     if (d_unique_idx[i] % n_samples == 0) {  // first unique index is 0
       assert(d_unique_idx[i] % n_samples == 0);
-      d_neg_pos[d_unique_idx[i]] = {0, 0};   // class_id * n_samples = i
+      d_neg_pos[d_unique_idx[i]] = {0, 0};  // output_id * n_samples = i
       return;
     }
-    uint32_t class_id = d_unique_idx[i] / n_samples;
+    uint32_t output_id = d_unique_idx[i] / n_samples;
     d_neg_pos[d_unique_idx[i]] = d_fptp[d_unique_idx[i] - 1];
-    if (i == common::LastOf(class_id, d_unique_class_ptr)) {
+    if (i == common::LastOf(output_id, d_unique_output_ptr)) {
       // last one needs to be included.
-      size_t last = d_unique_idx[common::LastOf(class_id, d_unique_class_ptr)];
-      d_neg_pos[common::LastOf(class_id, d_class_ptr)] = d_fptp[last - 1];
+      size_t last = d_unique_idx[common::LastOf(output_id, d_unique_output_ptr)];
+      d_neg_pos[common::LastOf(output_id, d_output_ptr)] = d_fptp[last - 1];
       return;
     }
   });
 
   /**
-   * Reduce the result for each class
+   * Reduce the result for each output
    */
   auto s_d_auc = dh::ToSpan(d_auc);
-  SegmentedReduceAUC(ctx, d_unique_idx, d_class_ptr, d_unique_class_ptr, cache, area_fn,
-                     get_class_id, s_d_auc);
+  SegmentedReduceAUC(ctx, d_unique_idx, d_output_ptr, d_unique_output_ptr, cache, area_fn,
+                     get_output_id, s_d_auc);
 
   /**
-   * Scale the classes with number of samples for each class.
+   * Normalize each curve and assign its aggregation weight.
    */
-  dh::TemporaryArray<double> resutls(n_classes * 4);
-  auto d_results = dh::ToSpan(resutls);
-  auto local_area = d_results.subspan(0, n_classes);
-  auto fp = d_results.subspan(n_classes, n_classes);
-  auto tp = d_results.subspan(2 * n_classes, n_classes);
-  auto auc = d_results.subspan(3 * n_classes, n_classes);
+  dh::TemporaryArray<double> results(n_targets * 4);
+  auto d_results = dh::ToSpan(results);
+  auto local_area = d_results.subspan(0, n_targets);
+  auto fp = d_results.subspan(n_targets, n_targets);
+  auto output_weights = d_results.subspan(2 * n_targets, n_targets);
+  auto auc = d_results.subspan(3 * n_targets, n_targets);
 
-  dh::LaunchN(n_classes, ctx->CUDACtx()->Stream(), [=] XGBOOST_DEVICE(size_t c) {
+  dh::LaunchN(n_targets, ctx->CUDACtx()->Stream(), [=] XGBOOST_DEVICE(size_t c) {
     auc[c] = s_d_auc[c];
     auto last = d_fptp[n_samples * c + (n_samples - 1)];
     fp[c] = last.first;
-    if (scale) {
+    if (is_roc) {
       local_area[c] = last.first * last.second;
-      tp[c] = last.second;
+      output_weights[c] = type == MultiAUCType::kMultiClass ? last.second : 1.0f;
     } else {
       local_area[c] = 1.0f;
-      tp[c] = 1.0f;
+      output_weights[c] = 1.0f;
     }
   });
-  return ScaleClasses(ctx, info.IsColumnSplit(), d_results, local_area, tp, auc, n_classes);
+  return ScaleOutputs(ctx, false, d_results, local_area, output_weights, auc, n_targets);
 }
 
-void MultiClassSortedIdx(Context const *ctx, common::Span<float const> predts,
-                         common::Span<uint32_t> d_class_ptr,
-                         std::shared_ptr<DeviceAUCCache> cache) {
-  size_t n_classes = d_class_ptr.size() - 1;
+void MultiSortedIdx(Context const *ctx, common::Span<float const> predts,
+                    common::Span<uint32_t> d_output_ptr, std::shared_ptr<DeviceAUCCache> cache) {
+  size_t n_targets = d_output_ptr.size() - 1;
   auto d_predts_t = dh::ToSpan(cache->predts_t);
-  auto n_samples = d_predts_t.size() / n_classes;
+  auto n_samples = d_predts_t.size() / n_targets;
   if (n_samples == 0) {
     return;
   }
-  Transpose(predts, d_predts_t, n_samples, n_classes);
-  dh::LaunchN(n_classes + 1, ctx->CUDACtx()->Stream(),
-              [=] XGBOOST_DEVICE(size_t i) { d_class_ptr[i] = i * n_samples; });
+  Transpose(predts, d_predts_t, n_samples, n_targets);
+  dh::LaunchN(n_targets + 1, ctx->CUDACtx()->Stream(),
+              [=] XGBOOST_DEVICE(size_t i) { d_output_ptr[i] = i * n_samples; });
   auto d_sorted_idx = dh::ToSpan(cache->sorted_idx);
-  common::SegmentedArgSort<false, false>(ctx, d_predts_t, d_class_ptr, d_sorted_idx);
+  common::SegmentedArgSort<false, false>(ctx, d_predts_t, d_output_ptr, d_sorted_idx);
 }
 
-double GPUMultiClassROCAUC(Context const *ctx, common::Span<float const> predts,
-                           MetaInfo const &info, std::shared_ptr<DeviceAUCCache> *p_cache,
-                           std::size_t n_classes) {
-  auto& cache = *p_cache;
+double MultiROCAUC(Context const *ctx, common::Span<float const> predts, MetaInfo const &info,
+                   std::shared_ptr<DeviceAUCCache> *p_cache, std::size_t n_targets,
+                   MultiAUCType type) {
+  auto &cache = *p_cache;
   InitCacheOnce<true>(predts, p_cache);
 
   /**
-   * Create sorted index for each class
+   * Create sorted index for each output
    */
-  dh::TemporaryArray<uint32_t> class_ptr(n_classes + 1, 0);
-  MultiClassSortedIdx(ctx, predts, dh::ToSpan(class_ptr), cache);
+  dh::TemporaryArray<uint32_t> output_ptr(n_targets + 1, 0);
+  MultiSortedIdx(ctx, predts, dh::ToSpan(output_ptr), cache);
 
   auto fn = [] XGBOOST_DEVICE(double fp_prev, double fp, double tp_prev, double tp,
-                              size_t /*class_id*/) {
+                              size_t /*output_id*/) {
     return TrapezoidArea(fp_prev, fp, tp_prev, tp);
   };
-  return GPUMultiClassAUCOVR<true>(ctx, info, dh::ToSpan(class_ptr), n_classes, cache, fn);
+  return MultiAUC<true>(ctx, info, dh::ToSpan(output_ptr), n_targets, type, cache, fn);
 }
 
 namespace {
@@ -492,10 +485,10 @@ struct RankScanItem {
 };
 }  // anonymous namespace
 
-std::pair<double, std::uint32_t> GPURankingAUC(Context const *ctx, common::Span<float const> predts,
-                                               MetaInfo const &info,
-                                               std::shared_ptr<DeviceAUCCache> *p_cache) {
-  auto& cache = *p_cache;
+std::pair<double, std::uint32_t> RankingAUC(Context const *ctx, common::Span<float const> predts,
+                                            MetaInfo const &info,
+                                            std::shared_ptr<DeviceAUCCache> *p_cache) {
+  auto &cache = *p_cache;
   InitCacheOnce<false>(predts, p_cache);
 
   dh::caching_device_vector<bst_group_t> group_ptr(info.group_ptr_);
@@ -505,7 +498,7 @@ std::pair<double, std::uint32_t> GPURankingAUC(Context const *ctx, common::Span<
    * Validate the dataset
    */
   auto check_it = dh::MakeTransformIterator<size_t>(
-      thrust::make_counting_iterator(0),
+      dh::make_counting_iterator(0),
       [=] XGBOOST_DEVICE(size_t i) { return d_group_ptr[i + 1] - d_group_ptr[i]; });
   size_t n_valid =
       thrust::count_if(ctx->CUDACtx()->CTP(), check_it, check_it + group_ptr.size() - 1,
@@ -534,7 +527,7 @@ std::pair<double, std::uint32_t> GPURankingAUC(Context const *ctx, common::Span<
                                                      std::numeric_limits<std::size_t>::max());
   CHECK_LT(n_threads, std::numeric_limits<int32_t>::max());
   // get the coordinate in nested summation
-  auto get_i_j = [=]XGBOOST_DEVICE(size_t idx, size_t query_group_idx) {
+  auto get_i_j = [=] XGBOOST_DEVICE(size_t idx, size_t query_group_idx) {
     auto data_group_begin = d_group_ptr[query_group_idx];
     size_t n_samples = d_group_ptr[query_group_idx + 1] - data_group_begin;
     auto thread_group_begin = d_threads_group_ptr[query_group_idx];
@@ -546,10 +539,10 @@ std::pair<double, std::uint32_t> GPURankingAUC(Context const *ctx, common::Span<
     // index.
     i += data_group_begin;
     j += data_group_begin;
-    return thrust::make_pair(i, j);
+    return cuda::std::make_pair(i, j);
   };  // NOLINT
   auto in = dh::MakeTransformIterator<RankScanItem>(
-      thrust::make_counting_iterator(0), [=] XGBOOST_DEVICE(size_t idx) {
+      dh::make_counting_iterator(0), [=] XGBOOST_DEVICE(size_t idx) {
         bst_group_t query_group_idx = dh::SegmentId(d_threads_group_ptr, idx);
         auto data_group_begin = d_group_ptr[query_group_idx];
         size_t n_samples = d_group_ptr[query_group_idx + 1] - data_group_begin;
@@ -559,7 +552,7 @@ std::pair<double, std::uint32_t> GPURankingAUC(Context const *ctx, common::Span<
         }
 
         size_t i, j;
-        thrust::tie(i, j) = get_i_j(idx, query_group_idx);
+        cuda::std::tie(i, j) = get_i_j(idx, query_group_idx);
 
         float predt = predts[d_sorted_idx[i]] - predts[d_sorted_idx[j]];
         float w = common::Sqr(d_weights.empty() ? 1.0f : d_weights[query_group_idx]);
@@ -581,8 +574,6 @@ std::pair<double, std::uint32_t> GPURankingAUC(Context const *ctx, common::Span<
       [=] XGBOOST_DEVICE(RankScanItem const &item) -> RankScanItem {
         auto group_id = item.group_id;
         assert(group_id < d_group_ptr.size());
-        auto data_group_begin = d_group_ptr[group_id];
-        size_t n_samples = d_group_ptr[group_id + 1] - data_group_begin;
         // last item of current group
         if (item.idx == common::LastOf(group_id, d_threads_group_ptr)) {
           if (item.w > 0) {
@@ -610,11 +601,10 @@ std::pair<double, std::uint32_t> GPURankingAUC(Context const *ctx, common::Span<
   return std::make_pair(auc, n_valid);
 }
 
-std::tuple<double, double, double> GPUBinaryPRAUC(Context const *ctx,
-                                                  common::Span<float const> predts,
-                                                  MetaInfo const &info,
-                                                  std::shared_ptr<DeviceAUCCache> *p_cache) {
-  auto& cache = *p_cache;
+std::tuple<double, double, double> BinaryPRAUC(Context const *ctx, common::Span<float const> predts,
+                                               MetaInfo const &info,
+                                               std::shared_ptr<DeviceAUCCache> *p_cache) {
+  auto &cache = *p_cache;
   InitCacheOnce<false>(predts, p_cache);
 
   /**
@@ -626,41 +616,39 @@ std::tuple<double, double, double> GPUBinaryPRAUC(Context const *ctx,
   auto labels = info.labels.View(ctx->Device());
   auto d_weights = info.weights_.ConstDeviceSpan();
   auto get_weight = common::OptionalWeights{d_weights};
-  auto it = dh::MakeTransformIterator<Pair>(
-      thrust::make_counting_iterator(0ul), [=] XGBOOST_DEVICE(size_t i) {
-        auto w = get_weight[d_sorted_idx[i]];
-        return thrust::make_pair(labels(d_sorted_idx[i]) * w,
-                                 (1.0f - labels(d_sorted_idx[i])) * w);
-      });
+  auto it = dh::MakeTransformIterator<Pair>(dh::make_counting_iterator(0ul), [=] XGBOOST_DEVICE(
+                                                                                 size_t i) {
+    auto w = get_weight[d_sorted_idx[i]];
+    return cuda::std::make_pair(labels(d_sorted_idx[i]) * w, (1.0f - labels(d_sorted_idx[i])) * w);
+  });
   double total_pos, total_neg;
-  thrust::tie(total_pos, total_neg) = thrust::reduce(ctx->CUDACtx()->CTP(), it, it + labels.Size(),
-                                                     Pair{0.0, 0.0}, PairPlus<double, double>{});
+  cuda::std::tie(total_pos, total_neg) = thrust::reduce(
+      ctx->CUDACtx()->CTP(), it, it + labels.Size(), Pair{0.0, 0.0}, PairPlus<double, double>{});
 
   if (total_pos <= 0.0 || total_neg <= 0.0) {
     return {0.0f, 0.0f, 0.0f};
   }
 
-  auto fn = [total_pos] XGBOOST_DEVICE(double fp_prev, double fp, double tp_prev,
-                                       double tp) {
+  auto fn = [total_pos] XGBOOST_DEVICE(double fp_prev, double fp, double tp_prev, double tp) {
     return detail::CalcDeltaPRAUC(fp_prev, fp, tp_prev, tp, total_pos);
   };
   double fp, tp, auc;
-  std::tie(fp, tp, auc) = GPUBinaryAUC(ctx, predts, info, d_sorted_idx, fn, cache);
+  std::tie(fp, tp, auc) = BinaryAUC(ctx, predts, info, d_sorted_idx, fn, cache);
   return std::make_tuple(1.0, 1.0, auc);
 }
 
-double GPUMultiClassPRAUC(Context const *ctx, common::Span<float const> predts,
-                          MetaInfo const &info, std::shared_ptr<DeviceAUCCache> *p_cache,
-                          std::size_t n_classes) {
-  auto& cache = *p_cache;
+double MultiPRAUC(Context const *ctx, common::Span<float const> predts, MetaInfo const &info,
+                  std::shared_ptr<DeviceAUCCache> *p_cache, std::size_t n_targets,
+                  MultiAUCType type) {
+  auto &cache = *p_cache;
   InitCacheOnce<true>(predts, p_cache);
 
   /**
-   * Create sorted index for each class
+   * Create sorted index for each output
    */
-  dh::TemporaryArray<uint32_t> class_ptr(n_classes + 1, 0);
-  auto d_class_ptr = dh::ToSpan(class_ptr);
-  MultiClassSortedIdx(ctx, predts, d_class_ptr, cache);
+  dh::TemporaryArray<uint32_t> output_ptr(n_targets + 1, 0);
+  auto d_output_ptr = dh::ToSpan(output_ptr);
+  MultiSortedIdx(ctx, predts, d_output_ptr, cache);
   auto d_sorted_idx = dh::ToSpan(cache->sorted_idx);
 
   auto d_weights = info.weights_.ConstDeviceSpan();
@@ -670,44 +658,45 @@ double GPUMultiClassPRAUC(Context const *ctx, common::Span<float const> predts,
    */
   auto labels = info.labels.View(ctx->Device());
   auto n_samples = info.num_row_;
-  dh::caching_device_vector<Pair> totals(n_classes);
-  auto key_it =
-      dh::MakeTransformIterator<size_t>(thrust::make_counting_iterator(0ul),
-                                        [n_samples] XGBOOST_DEVICE(size_t i) {
-                                          return i / n_samples;  // class id
-                                        });
+  dh::caching_device_vector<Pair> totals(n_targets);
+  auto key_it = dh::MakeTransformIterator<size_t>(dh::make_counting_iterator(0ul),
+                                                  [n_samples] XGBOOST_DEVICE(size_t i) {
+                                                    return i / n_samples;  // output id
+                                                  });
   auto get_weight = common::OptionalWeights{d_weights};
-  auto val_it = dh::MakeTransformIterator<thrust::pair<double, double>>(
-      thrust::make_counting_iterator(0ul), [=] XGBOOST_DEVICE(size_t i) {
-        auto idx = d_sorted_idx[i] % n_samples;
-        auto w = get_weight[idx];
-        auto class_id = i / n_samples;
-        auto y = labels(idx) == class_id;
-        return thrust::make_pair(y * w, (1.0f - y) * w);
+  auto val_it = dh::MakeTransformIterator<cuda::std::pair<double, double>>(
+      dh::make_counting_iterator(0ul), [=] XGBOOST_DEVICE(size_t i) {
+        auto ridx = d_sorted_idx[i] % n_samples;
+        auto w = get_weight[ridx];
+        auto output_id = i / n_samples;
+        auto y =
+            type == MultiAUCType::kMultiClass ? labels(ridx) == output_id : labels(ridx, output_id);
+        return cuda::std::make_pair(y * w, (1.0f - y) * w);
       });
   thrust::reduce_by_key(ctx->CUDACtx()->CTP(), key_it, key_it + predts.size(), val_it,
-                        thrust::make_discard_iterator(), totals.begin(), thrust::equal_to<size_t>{},
+                        thrust::make_discard_iterator(), totals.begin(), std::equal_to<size_t>{},
                         PairPlus<double, double>{});
 
   /**
    * Calculate AUC
    */
   auto d_totals = dh::ToSpan(totals);
-  auto fn = [d_totals] XGBOOST_DEVICE(double fp_prev, double fp, double tp_prev,
-                                      double tp, size_t class_id) {
-    auto total_pos = d_totals[class_id].first;
-    return detail::CalcDeltaPRAUC(fp_prev, fp, tp_prev, tp,
-                                  d_totals[class_id].first);
+  auto fn = [d_totals] XGBOOST_DEVICE(double fp_prev, double fp, double tp_prev, double tp,
+                                      size_t output_id) {
+    auto total = d_totals[output_id];
+    if (total.first <= 0.0 || total.second <= 0.0) {
+      return std::numeric_limits<double>::quiet_NaN();
+    }
+    return detail::CalcDeltaPRAUC(fp_prev, fp, tp_prev, tp, total.first);
   };
-  return GPUMultiClassAUCOVR<false>(ctx, info, d_class_ptr, n_classes, cache, fn);
+  return MultiAUC<false>(ctx, info, d_output_ptr, n_targets, type, cache, fn);
 }
 
 template <typename Fn>
-std::pair<double, uint32_t> GPURankingPRAUCImpl(Context const *ctx,
-                                                common::Span<float const> predts,
-                                                MetaInfo const &info,
-                                                common::Span<uint32_t> d_group_ptr,
-                                                std::shared_ptr<DeviceAUCCache> cache, Fn area_fn) {
+std::pair<double, uint32_t> RankingPRAUCImpl(Context const *ctx, common::Span<float const> predts,
+                                             MetaInfo const &info,
+                                             common::Span<uint32_t> d_group_ptr,
+                                             std::shared_ptr<DeviceAUCCache> cache, Fn area_fn) {
   /**
    * Sorted idx
    */
@@ -721,7 +710,6 @@ std::pair<double, uint32_t> GPURankingPRAUCImpl(Context const *ctx,
   /**
    * Linear scan
    */
-  size_t n_samples = labels.Shape(0);
   dh::caching_device_vector<double> d_auc(n_groups, 0);
   auto get_weight = common::OptionalWeights{weights};
   auto d_fptp = dh::ToSpan(cache->fptp);
@@ -734,7 +722,7 @@ std::pair<double, uint32_t> GPURankingPRAUCImpl(Context const *ctx,
     float w = get_weight[group_id];
     float fp = (1.0 - label) * w;
     float tp = label * w;
-    return thrust::make_pair(fp, tp);
+    return cuda::std::make_pair(fp, tp);
   };  // NOLINT
   dh::LaunchN(d_sorted_idx.size(), ctx->CUDACtx()->Stream(),
               [=] XGBOOST_DEVICE(size_t i) { d_fptp[i] = get_fp_tp(i); });
@@ -744,29 +732,21 @@ std::pair<double, uint32_t> GPURankingPRAUCImpl(Context const *ctx,
    */
   auto d_unique_idx = dh::ToSpan(cache->unique_idx);
   dh::Iota(d_unique_idx, ctx->CUDACtx()->Stream());
-  auto uni_key = dh::MakeTransformIterator<thrust::pair<uint32_t, float>>(
-      thrust::make_counting_iterator(0), [=] XGBOOST_DEVICE(size_t i) {
+  auto uni_key = dh::MakeTransformIterator<cuda::std::pair<uint32_t, float>>(
+      dh::make_counting_iterator(0), [=] XGBOOST_DEVICE(size_t i) {
         auto idx = d_sorted_idx[i];
         bst_group_t group_id = dh::SegmentId(d_group_ptr, idx);
         float predt = predts[idx];
-        return thrust::make_pair(group_id, predt);
+        return cuda::std::make_pair(group_id, predt);
       });
 
   // unique values are sparse, so we need a CSR style indptr
   dh::TemporaryArray<uint32_t> unique_class_ptr(d_group_ptr.size());
   auto d_unique_class_ptr = dh::ToSpan(unique_class_ptr);
-
   auto n_uniques = dh::SegmentedUniqueByKey(
-      ctx->CUDACtx()->TP(),
-      dh::tbegin(d_group_ptr),
-      dh::tend(d_group_ptr),
-      uni_key,
-      uni_key + d_sorted_idx.size(),
-      dh::tbegin(d_unique_idx),
-      d_unique_class_ptr.data(),
-      dh::tbegin(d_unique_idx),
-      thrust::equal_to<thrust::pair<uint32_t, float>>{});
-
+      ctx->CUDACtx()->TP(), dh::tbegin(d_group_ptr), dh::tend(d_group_ptr), uni_key,
+      uni_key + d_sorted_idx.size(), dh::tbegin(d_unique_idx), d_unique_class_ptr.data(),
+      dh::tbegin(d_unique_idx), std::equal_to<cuda::std::pair<uint32_t, float>>{});
   d_unique_idx = d_unique_idx.subspan(0, n_uniques);
 
   auto get_group_id = [=] XGBOOST_DEVICE(size_t idx) {
@@ -777,8 +757,7 @@ std::pair<double, uint32_t> GPURankingPRAUCImpl(Context const *ctx,
   // scatter unique FP_PREV/TP_PREV values
   auto d_neg_pos = dh::ToSpan(cache->neg_pos);
   dh::LaunchN(d_unique_idx.size(), [=] XGBOOST_DEVICE(size_t i) {
-    if (thrust::binary_search(thrust::seq, d_unique_class_ptr.cbegin(),
-                              d_unique_class_ptr.cend(),
+    if (thrust::binary_search(thrust::seq, d_unique_class_ptr.cbegin(), d_unique_class_ptr.cend(),
                               i)) {  // first unique index is 0
       d_neg_pos[d_unique_idx[i]] = {0, 0};
       return;
@@ -806,28 +785,27 @@ std::pair<double, uint32_t> GPURankingPRAUCImpl(Context const *ctx,
   double auc;
   uint32_t invalid_groups;
   {
-    auto it = dh::MakeTransformIterator<thrust::pair<double, uint32_t>>(
-        thrust::make_counting_iterator(0ul), [=] XGBOOST_DEVICE(size_t g) {
+    auto it = dh::MakeTransformIterator<cuda::std::pair<double, uint32_t>>(
+        dh::make_counting_iterator(0ul), [=] XGBOOST_DEVICE(size_t g) {
           double fp, tp;
-          thrust::tie(fp, tp) = d_fptp[common::LastOf(g, d_group_ptr)];
+          cuda::std::tie(fp, tp) = d_fptp[common::LastOf(g, d_group_ptr)];
           double area = fp * tp;
           auto n_documents = d_group_ptr[g + 1] - d_group_ptr[g];
           if (area > 0 && n_documents >= 2) {
-            return thrust::make_pair(s_d_auc[g], static_cast<uint32_t>(0));
+            return cuda::std::make_pair(s_d_auc[g], static_cast<uint32_t>(0));
           }
-          return thrust::make_pair(0.0, static_cast<uint32_t>(1));
+          return cuda::std::make_pair(0.0, static_cast<uint32_t>(1));
         });
-    thrust::tie(auc, invalid_groups) =
+    cuda::std::tie(auc, invalid_groups) =
         thrust::reduce(ctx->CUDACtx()->CTP(), it, it + n_groups,
-                       thrust::pair<double, uint32_t>(0.0, 0), PairPlus<double, uint32_t>{});
+                       cuda::std::pair<double, uint32_t>(0.0, 0), PairPlus<double, uint32_t>{});
   }
   return std::make_pair(auc, n_groups - invalid_groups);
 }
 
-std::pair<double, std::uint32_t> GPURankingPRAUC(Context const *ctx,
-                                                 common::Span<float const> predts,
-                                                 MetaInfo const &info,
-                                                 std::shared_ptr<DeviceAUCCache> *p_cache) {
+std::pair<double, std::uint32_t> RankingPRAUC(Context const *ctx, common::Span<float const> predts,
+                                              MetaInfo const &info,
+                                              std::shared_ptr<DeviceAUCCache> *p_cache) {
   dh::safe_cuda(cudaSetDevice(ctx->Ordinal()));
   if (predts.empty()) {
     return std::make_pair(0.0, static_cast<uint32_t>(0));
@@ -853,41 +831,97 @@ std::pair<double, std::uint32_t> GPURankingPRAUC(Context const *ctx,
                      PRAUCLabelInvalid{})) {
     InvalidLabels();
   }
-
   /**
    * Get total positive/negative for each group.
    */
   auto d_weights = info.weights_.ConstDeviceSpan();
-  dh::caching_device_vector<thrust::pair<double, double>> totals(n_groups);
+  dh::caching_device_vector<cuda::std::pair<double, double>> totals(n_groups);
   auto key_it = dh::MakeTransformIterator<size_t>(
-      thrust::make_counting_iterator(0ul),
+      dh::make_counting_iterator(0ul),
       [=] XGBOOST_DEVICE(size_t i) { return dh::SegmentId(d_group_ptr, i); });
-  auto val_it = dh::MakeTransformIterator<Pair>(
-      thrust::make_counting_iterator(0ul), [=] XGBOOST_DEVICE(size_t i) {
-        float w = 1.0f;
-        if (!d_weights.empty()) {
-          // Avoid a binary search if the groups are not weighted.
-          auto g = dh::SegmentId(d_group_ptr, i);
-          w = d_weights[g];
-        }
-        auto y = labels(i);
-        return thrust::make_pair(y * w, (1.0 - y) * w);
-      });
+  auto val_it = dh::MakeTransformIterator<Pair>(dh::make_counting_iterator(0ul),
+                                                [=] XGBOOST_DEVICE(size_t i) {
+                                                  float w = 1.0f;
+                                                  // Avoid a binary search if the groups
+                                                  // are not weighted.
+                                                  if (!d_weights.empty()) {
+                                                    auto g = dh::SegmentId(d_group_ptr, i);
+                                                    w = d_weights[g];
+                                                  }
+                                                  auto y = labels(i);
+                                                  return cuda::std::make_pair(y * w, (1.0 - y) * w);
+                                                });
   thrust::reduce_by_key(ctx->CUDACtx()->CTP(), key_it, key_it + predts.size(), val_it,
-                        thrust::make_discard_iterator(), totals.begin(), thrust::equal_to<size_t>{},
-                        PairPlus<double, double>{});
+                        thrust::make_discard_iterator(), totals.begin(), std::equal_to<size_t>{},
+                        PairPlus<double, double>{});  // NOLINT
 
   /**
    * Calculate AUC
    */
   auto d_totals = dh::ToSpan(totals);
-  auto fn = [d_totals] XGBOOST_DEVICE(double fp_prev, double fp, double tp_prev,
-                                      double tp, size_t group_id) {
-    auto total_pos = d_totals[group_id].first;
-    return detail::CalcDeltaPRAUC(fp_prev, fp, tp_prev, tp,
-                                  d_totals[group_id].first);
+  auto fn = [d_totals] XGBOOST_DEVICE(double fp_prev, double fp, double tp_prev, double tp,
+                                      size_t group_id) {
+    return detail::CalcDeltaPRAUC(fp_prev, fp, tp_prev, tp, d_totals[group_id].first);
   };
-  return GPURankingPRAUCImpl(ctx, predts, info, d_group_ptr, cache, fn);
+  return RankingPRAUCImpl(ctx, predts, info, d_group_ptr, cache, fn);
 }
-}  // namespace metric
-}  // namespace xgboost
+
+namespace {
+void PrepareInputs(Context const *ctx, HostDeviceVector<float> const &preds, MetaInfo const &info) {
+  preds.SetDevice(ctx->Device());
+  info.labels.SetDevice(ctx->Device());
+  info.weights_.SetDevice(ctx->Device());
+}
+
+template <AUCCurve curve>
+std::tuple<double, double, double> BinaryAUCCuda(Context const *ctx,
+                                                 HostDeviceVector<float> const &preds,
+                                                 MetaInfo const &info,
+                                                 std::shared_ptr<DeviceAUCCache> *cache) {
+  PrepareInputs(ctx, preds, info);
+  if constexpr (curve == AUCCurve::kROC) {
+    return BinaryROCAUC(ctx, preds.ConstDeviceSpan(), info, cache);
+  } else {
+    return BinaryPRAUC(ctx, preds.ConstDeviceSpan(), info, cache);
+  }
+}
+
+template <AUCCurve curve>
+double MultiAUCCuda(Context const *ctx, HostDeviceVector<float> const &preds, MetaInfo const &info,
+                    std::shared_ptr<DeviceAUCCache> *cache, std::size_t n_outputs,
+                    MultiAUCType type) {
+  PrepareInputs(ctx, preds, info);
+  if constexpr (curve == AUCCurve::kROC) {
+    return MultiROCAUC(ctx, preds.ConstDeviceSpan(), info, cache, n_outputs, type);
+  } else {
+    return MultiPRAUC(ctx, preds.ConstDeviceSpan(), info, cache, n_outputs, type);
+  }
+}
+
+template <AUCCurve curve>
+std::pair<double, std::uint32_t> RankingAUCCuda(Context const *ctx,
+                                                HostDeviceVector<float> const &preds,
+                                                MetaInfo const &info,
+                                                std::shared_ptr<DeviceAUCCache> *cache) {
+  PrepareInputs(ctx, preds, info);
+  if constexpr (curve == AUCCurve::kROC) {
+    return RankingAUC(ctx, preds.ConstDeviceSpan(), info, cache);
+  } else {
+    return RankingPRAUC(ctx, preds.ConstDeviceSpan(), info, cache);
+  }
+}
+
+auto const kRegisterBinaryROCCuda = common::KernelRegistration<BinaryAUCKernel<AUCCurve::kROC>>{
+    DeviceOrd::kCUDA, &BinaryAUCCuda<AUCCurve::kROC>};
+auto const kRegisterMultiROCCuda = common::KernelRegistration<MultiAUCKernel<AUCCurve::kROC>>{
+    DeviceOrd::kCUDA, &MultiAUCCuda<AUCCurve::kROC>};
+auto const kRegisterRankingROCCuda = common::KernelRegistration<RankingAUCKernel<AUCCurve::kROC>>{
+    DeviceOrd::kCUDA, &RankingAUCCuda<AUCCurve::kROC>};
+auto const kRegisterBinaryPRCuda = common::KernelRegistration<BinaryAUCKernel<AUCCurve::kPR>>{
+    DeviceOrd::kCUDA, &BinaryAUCCuda<AUCCurve::kPR>};
+auto const kRegisterMultiPRCuda = common::KernelRegistration<MultiAUCKernel<AUCCurve::kPR>>{
+    DeviceOrd::kCUDA, &MultiAUCCuda<AUCCurve::kPR>};
+auto const kRegisterRankingPRCuda = common::KernelRegistration<RankingAUCKernel<AUCCurve::kPR>>{
+    DeviceOrd::kCUDA, &RankingAUCCuda<AUCCurve::kPR>};
+}  // namespace
+}  // namespace xgboost::metric::cuda_impl

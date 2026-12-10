@@ -1,8 +1,7 @@
 /**
  * Copyright 2020-2026, XGBoost Contributors
  */
-#ifndef XGBOOST_TEST_REGRESSION_OBJ_H_
-#define XGBOOST_TEST_REGRESSION_OBJ_H_
+#pragma once
 
 #include <xgboost/context.h>  // for Context
 
@@ -15,6 +14,7 @@ void TestSquaredLog(const Context* ctx);
 void TestLogisticRegressionGPair(const Context* ctx);
 
 void TestLogisticRegressionBasic(const Context* ctx);
+void TestLogisticRegressionInitEstimation(const Context* ctx);
 
 void TestsLogisticRawGPair(const Context* ctx);
 
@@ -30,18 +30,20 @@ void TestTweedieRegressionGPair(const Context* ctx);
 
 void TestTweedieRegressionBasic(const Context* ctx);
 
+void TestNormalRegression(const Context* ctx);
+
 void TestCoxRegressionGPair(const Context* ctx);
+
+void TestCoxRegressionInitEstimation(const Context* ctx);
 
 void TestAbsoluteError(const Context* ctx);
 
-void TestAbsoluteErrorLeaf(const Context* ctx);
-
-void TestVectorLeafObj(Context const* ctx, std::string name, Args const& args, bst_idx_t n_samples,
-                       bst_idx_t n_target_labels, std::vector<float> const& sol_left,
-                       std::vector<float> const& sol_right);
-
 void TestPseudoHuber(const Context* ctx);
 
-}  // namespace xgboost
+void TestExpectileRegressionGPair(const Context* ctx);
 
-#endif  // XGBOOST_TEST_REGRESSION_OBJ_H_
+void TestExpectileRegressionMultiAlpha(const Context* ctx);
+
+void TestExpectileRegressionInitEstimation(const Context* ctx);
+
+}  // namespace xgboost

@@ -3,7 +3,7 @@
 import json
 from functools import partial, update_wrapper
 from string import ascii_lowercase
-from typing import Any, Dict, List, Union, overload
+from typing import Any, Dict, List, Optional, Union, overload
 
 import numpy as np
 import pytest
@@ -12,9 +12,10 @@ from sklearn.datasets import make_regression
 import xgboost.testing as tm
 
 from ..callback import TrainingCallback
-from ..compat import import_cupy
+from ..compat import import_cudf, import_cupy
 from ..core import (
     Booster,
+    CustomObj,
     DataIter,
     DMatrix,
     ExtMemQuantileDMatrix,
@@ -57,6 +58,101 @@ def get_basescore(
 
 
 # pylint: disable=too-many-locals
+def check_base_weights(
+    params: Dict[str, Any],
+    data: DMatrix,
+    obj: Optional[CustomObj] = None,
+) -> None:
+    """Check unscaled base weights and eta-scaled scalar or vector prediction leaves."""
+    params = {**params, "base_score": 0.0, "max_depth": 2}
+
+    def trees(booster: Booster) -> list[dict]:
+        model = json.loads(booster.save_raw(raw_format="json"))
+        return model["learner"]["gradient_booster"]["model"]["trees"]
+
+    for is_stump, num_parallel_tree in ((False, 1), (True, 1), (False, 2)):
+        params.update(
+            learning_rate=1.0,
+            num_parallel_tree=1,
+            min_split_loss=1e20 if is_stump else 0.0,
+        )
+        ref = train(params, data, num_boost_round=1, obj=obj)
+        ref_tree = trees(ref)[0]
+        ref_prediction = ref.predict(data)
+        assert (ref_tree["left_children"][0] == -1) == is_stump
+        if not is_stump:
+            assert len(ref_tree["left_children"]) > 3
+
+        params["num_parallel_tree"] = num_parallel_tree
+        for learning_rate in (0.0, 2.0):
+            params["learning_rate"] = learning_rate
+            booster = train(params, data, num_boost_round=1, obj=obj)
+            model_trees = trees(booster)
+            assert len(model_trees) == num_parallel_tree
+            for tree in model_trees:
+                np.testing.assert_equal(tree["base_weights"], ref_tree["base_weights"])
+            np.testing.assert_allclose(
+                booster.predict(data), ref_prediction * learning_rate, rtol=1e-6
+            )
+
+
+def check_split_gain_extremes(
+    device: Device, multi_strategy: str, tree_method: str = "hist"
+) -> None:
+    """Check tiny gains and small improvements to large parent scores."""
+    params = {
+        "tree_method": tree_method,
+        "device": device,
+        "multi_strategy": multi_strategy,
+        "reg_lambda": 0,
+        "eta": 1,
+    }
+
+    # Tiny gains should still separate the four groups. Each group has constant labels.
+    labels = np.repeat(np.arange(4, dtype=np.float32) * 1e-8, 32)
+    if multi_strategy == "multi_output_tree":
+        labels = np.column_stack((labels, -labels))
+    data = DMatrix(np.arange(len(labels)).reshape(-1, 1), label=labels)
+    grow_params = (
+        {"grow_policy": "lossguide", "max_depth": 0, "max_leaves": 128}
+        if tree_method == "hist"
+        else {}
+    )
+    model = train({**params, **grow_params}, data, num_boost_round=1)
+    np.testing.assert_array_equal(model.predict(data), labels)
+    assert np.unique(model.predict(data, pred_leaf=True)).size == 4
+
+    # Each target gains 2 from splitting a parent with a score of 8,388,608.
+    params["base_score"] = 0
+    labels = np.array([[2047, -2047], [2049, -2049]], dtype=np.float32)
+    data = DMatrix(np.array([[0], [1]]), label=labels)
+    model = train(params, data, num_boost_round=1)
+    np.testing.assert_array_equal(model.predict(data), labels)
+
+    # Constant labels can yield apparent gains from float rounding or summation across
+    # targets.
+    for n_rows, label in [(5, 4097), (24, 0.1)]:
+        labels = np.full((n_rows, 2), label, dtype=np.float32)
+        data = DMatrix(np.arange(n_rows).reshape(-1, 1), label=labels)
+        model = train(params, data, num_boost_round=1)
+        assert (model.predict(data, pred_leaf=True) == 0).all()
+
+
+def check_scalar_base_weights(
+    tree_method: str, device: Device, categorical: bool
+) -> None:
+    """Run the shared eta checks for scalar tree builders."""
+    features = np.repeat(np.arange(4, dtype=np.float32), 4).reshape(-1, 1)
+    labels = 2 * features[:, 0] + 1
+    data = DMatrix(features, labels, feature_types=["c" if categorical else "q"])
+    params = {
+        "tree_method": tree_method,
+        "device": device,
+        "max_cat_to_onehot": 1,
+    }
+    check_base_weights(params, data)
+
+
 def check_quantile_loss(tree_method: str, weighted: bool, device: Device) -> None:
     """Test for quantile loss."""
     from sklearn.metrics import mean_pinball_loss
@@ -102,7 +198,8 @@ def check_quantile_loss(tree_method: str, weighted: bool, device: Device) -> Non
     predt_multi = booster_multi.predict(Xy, strict_shape=True)
 
     assert non_increasing(evals_result["Train"]["quantile"])
-    assert evals_result["Train"]["quantile"][-1] < 20.0
+    # This deterministic fixture finishes near 30.4 with the scale-correct MM update.
+    assert evals_result["Train"]["quantile"][-1] < 35.0
     # check that there's a way to use custom metric and compare the results.
     metrics = [
         _metric_decorator(
@@ -133,7 +230,8 @@ def check_quantile_loss(tree_method: str, weighted: bool, device: Device) -> Non
             evals_result=evals_result,
         )
         assert non_increasing(evals_result["Train"]["quantile"])
-        assert evals_result["Train"]["quantile"][-1] < 30.0
+        # The slower median case finishes near 38.7; retain an absolute accuracy check.
+        assert evals_result["Train"]["quantile"][-1] < 40.0
         np.testing.assert_allclose(
             np.array(evals_result["Train"]["quantile"]),
             np.array(evals_result["Train"]["mean_pinball_loss"]),
@@ -142,8 +240,10 @@ def check_quantile_loss(tree_method: str, weighted: bool, device: Device) -> Non
         )
         predts[:, i] = booster_i.predict(Xy)
 
-    for i in range(alpha.shape[0]):
-        np.testing.assert_allclose(predts[:, i], predt_multi[:, i])
+    # Multi-quantile output is ordered row-wise to prevent crossing. Training remains
+    # independent per quantile, so it matches sorted single-quantile predictions.
+    np.testing.assert_allclose(np.sort(predts, axis=1), predt_multi)
+    assert np.all(np.diff(predt_multi, axis=1) >= 0.0)
 
 
 def check_quantile_loss_rf(
@@ -358,7 +458,7 @@ def check_get_quantile_cut_device(tree_method: str, use_cupy: bool) -> None:
         n_samples, n_features, n_categories, onehot=False, sparsity=0.8
     )
     if use_cupy:
-        import cudf
+        cudf = import_cudf()
 
         cp = import_cupy()
 
@@ -416,6 +516,8 @@ def _create_dmatrix(  # pylint: disable=too-many-arguments
     onehot: bool,
     extmem: bool,
     enable_categorical: bool,
+    n_targets: int = 1,
+    max_bin: Optional[int] = None,
 ) -> DMatrix:
     n_batches = max(min(2, n_samples), 1)
     it = CatIter(
@@ -428,11 +530,12 @@ def _create_dmatrix(  # pylint: disable=too-many-arguments
         onehot=onehot,
         device=device,
         cache="cache" if extmem else None,
+        n_targets=n_targets,
     )
     if extmem:
         if tree_method == "hist":
             Xy: DMatrix = ExtMemQuantileDMatrix(
-                it, enable_categorical=enable_categorical
+                it, enable_categorical=enable_categorical, max_bin=max_bin
             )
         elif tree_method == "approx":
             Xy = DMatrix(it, enable_categorical=enable_categorical)
@@ -450,12 +553,13 @@ def check_categorical_ohe(  # pylint: disable=too-many-arguments
     cols: int,
     rounds: int,
     cats: int,
-    device: str,
+    device: Device,
     tree_method: str,
-    extmem: bool,
+    extmem: bool = False,
+    multi_target: bool = False,
+    max_bin: Optional[int] = None,
 ) -> None:
     "Test for one-hot encoding with categorical data."
-
     by_etl_results: Dict[str, Dict[str, List[float]]] = {}
     by_builtin_results: Dict[str, Dict[str, List[float]]] = {}
 
@@ -463,8 +567,15 @@ def check_categorical_ohe(  # pylint: disable=too-many-arguments
         "tree_method": tree_method,
         # Use one-hot exclusively
         "max_cat_to_onehot": USE_ONEHOT,
+        "reg_lambda": 0,
         "device": device,
     }
+    if max_bin is not None:
+        parameters["max_bin"] = max_bin
+
+    n_targets = 3 if multi_target else 1
+    if multi_target:
+        parameters["multi_strategy"] = "multi_output_tree"
 
     Xy_onehot = _create_dmatrix(
         rows,
@@ -476,15 +587,9 @@ def check_categorical_ohe(  # pylint: disable=too-many-arguments
         tree_method=tree_method,
         extmem=extmem,
         enable_categorical=False,
+        n_targets=n_targets,
+        max_bin=max_bin,
     )
-    train(
-        parameters,
-        Xy_onehot,
-        num_boost_round=rounds,
-        evals=[(Xy_onehot, "Train")],
-        evals_result=by_etl_results,
-    )
-
     Xy_cat = _create_dmatrix(
         rows,
         cols,
@@ -495,8 +600,18 @@ def check_categorical_ohe(  # pylint: disable=too-many-arguments
         onehot=False,
         extmem=extmem,
         enable_categorical=True,
+        n_targets=n_targets,
+        max_bin=max_bin,
     )
+
     train(
+        parameters,
+        Xy_onehot,
+        num_boost_round=rounds,
+        evals=[(Xy_onehot, "Train")],
+        evals_result=by_etl_results,
+    )
+    booster_onehot = train(
         parameters,
         Xy_cat,
         num_boost_round=rounds,
@@ -519,19 +634,30 @@ def check_categorical_ohe(  # pylint: disable=too-many-arguments
     by_grouping: Dict[str, Dict[str, List[float]]] = {}
     # switch to partition-based splits
     parameters["max_cat_to_onehot"] = USE_PART
-    parameters["reg_lambda"] = 0
-    train(
+    booster_partition = train(
         parameters,
         Xy_cat,
         num_boost_round=rounds,
         evals=[(Xy_cat, "Train")],
         evals_result=by_grouping,
     )
-    rmse_oh = by_builtin_results["Train"]["rmse"]
     rmse_group = by_grouping["Train"]["rmse"]
-    # always better or equal to onehot when there's no regularization.
-    for a, b in zip(rmse_oh, rmse_group):
-        assert a >= b
+    assert non_increasing(rmse_group)
+
+    model_onehot = json.loads(booster_onehot.save_raw(raw_format="json"))
+    model_partition = json.loads(booster_partition.save_raw(raw_format="json"))
+    tree_onehot = model_onehot["learner"]["gradient_booster"]["model"]["trees"][0]
+    tree_partition = model_partition["learner"]["gradient_booster"]["model"]["trees"][0]
+    assert tree_onehot["categories_sizes"]
+    assert tree_partition["categories_sizes"]
+    assert all(size == 1 for size in tree_onehot["categories_sizes"])
+
+    if not multi_target:
+        # Scalar partition sorting finds the best split for a fixed node. Compare the
+        # common root instead of complete greedy trees, whose later paths can diverge.
+        gain_onehot = tree_onehot["loss_changes"][0]
+        gain_partition = tree_partition["loss_changes"][0]
+        assert gain_partition >= gain_onehot or np.isclose(gain_partition, gain_onehot)
 
     parameters["reg_lambda"] = 1.0
     by_grouping = {}
@@ -543,6 +669,29 @@ def check_categorical_ohe(  # pylint: disable=too-many-arguments
         evals_result=by_grouping,
     )
     assert non_increasing(by_grouping["Train"]["rmse"]), by_grouping
+
+
+def check_categorical_bitfield_boundaries(
+    device: Device, cats: int, multi_target: bool
+) -> None:
+    """Test scalar and vector categorical splits at bit-field word boundaries."""
+    n_targets = 3 if multi_target else 1
+    X, y = tm.make_categorical(
+        1000, 2, cats, onehot=False, n_targets=n_targets, sparsity=0.0
+    )
+    Xy = QuantileDMatrix(X, y, enable_categorical=True)
+    params: Dict[str, Any] = {"device": device, "tree_method": "hist"}
+    if multi_target:
+        params["multi_strategy"] = "multi_output_tree"
+
+    for max_cat_to_onehot in [1, 128]:
+        params["max_cat_to_onehot"] = max_cat_to_onehot
+        booster = train(params, Xy, num_boost_round=1)
+
+        assert booster.get_score(importance_type="weight")
+        predt = booster.predict(Xy)
+        assert predt.shape == y.shape
+        assert np.isfinite(predt).all()
 
 
 def check_categorical_missing(  # pylint: disable=too-many-arguments
@@ -636,7 +785,9 @@ def run_invalid_category(tree_method: str, device: Device) -> None:
         train({"tree_method": tree_method, "device": device}, Xy)
 
     # mixed positive and negative values
-    X = rng.normal(loc=0, scale=1, size=1000).reshape(100, 10)  # type: ignore
+    X = rng.normal(loc=0, scale=1, size=1000).reshape(  # type: ignore[assignment]
+        100, 10
+    )
     y = rng.normal(loc=0, scale=1, size=100)
 
     Xy = DMatrix(X, y, feature_types=["c"] * 10)

@@ -123,6 +123,16 @@ def test_dmatrix_ctor(is_feature_cols: bool, is_qdm: bool) -> None:
     run_dmatrix_ctor(is_feature_cols, is_qdm, on_gpu=False)
 
 
+@pytest.mark.skipif(**tm.no_cudf())
+@tm.timeout(120)
+@pytest.mark.parametrize(
+    "is_feature_cols,is_qdm",
+    [(True, True), (True, False), (False, True), (False, False)],
+)
+def test_dmatrix_ctor_gpu(is_feature_cols: bool, is_qdm: bool) -> None:
+    run_dmatrix_ctor(is_feature_cols, is_qdm, on_gpu=True)
+
+
 def test_read_csr_matrix_from_unwrapped_spark_vec() -> None:
     from scipy.sparse import csr_matrix
 

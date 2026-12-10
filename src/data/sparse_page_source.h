@@ -1,5 +1,5 @@
 /**
- *  Copyright 2014-2024, XGBoost Contributors
+ *  Copyright 2014-2026, XGBoost Contributors
  * \file sparse_page_source.h
  */
 #ifndef XGBOOST_DATA_SPARSE_PAGE_SOURCE_H_
@@ -58,9 +58,7 @@ struct Cache {
     return name + format;
   }
 
-  [[nodiscard]] std::string ShardName() const {
-    return ShardName(this->name, this->format);
-  }
+  [[nodiscard]] std::string ShardName() const { return ShardName(this->name, this->format); }
   [[nodiscard]] bool OnHost() const { return on_host; }
   /**
    * @brief Record a page with size of n_bytes.
@@ -132,9 +130,7 @@ class TryLockGuard {
   explicit TryLockGuard(std::mutex& lock) : lock_{lock} {  // NOLINT
     CHECK(lock_.try_lock()) << "Multiple threads attempting to use Sparse DMatrix.";
   }
-  ~TryLockGuard() {
-    lock_.unlock();
-  }
+  ~TryLockGuard() { lock_.unlock(); }
 };
 
 // Similar to `dmlc::OMPException`, but doesn't need the threads to be joined before rethrow
@@ -239,6 +235,7 @@ class DefaultFormatPolicy {
     std::unique_ptr<FormatT> fmt{::xgboost::data::CreatePageFormat<S>("raw")};
     return fmt;
   }
+  static void DestroyPage(std::shared_ptr<S>* page) { page->reset(); }
 };
 
 /**
@@ -259,10 +256,7 @@ class SparsePageSourceImpl : public BatchIteratorImpl<S>, public FormatStreamPol
   std::mutex single_threaded_;
   // The current page.
   std::shared_ptr<S> page_;
-  // Workers for fetching data from external memory.
-  common::ThreadPool workers_;
-
-  bool at_end_ {false};
+  bool at_end_{false};
   float missing_;
   std::int32_t nthreads_;
   bst_feature_t n_features_;
@@ -283,8 +277,11 @@ class SparsePageSourceImpl : public BatchIteratorImpl<S>, public FormatStreamPol
   // OOM error should be rare.
   ExceHandler exce_;
   common::Monitor monitor_;
+  // Destroy the workers before the state accessed by their tasks.
+  common::ThreadPool workers_;
 
   [[nodiscard]] bool ReadCache() {
+    CHECK_LE(page_.use_count(), 1) << "Cannot retain a page across iteration.";
     if (!cache_info_->written) {
       return false;
     }
@@ -303,9 +300,9 @@ class SparsePageSourceImpl : public BatchIteratorImpl<S>, public FormatStreamPol
 
     exce_.Rethrow();
     // Clear out the existing page before loading new ones. This helps reduce memory usage
-    // when page is not loaded with mmap, in addition, it triggers necessary CUDA
-    // synchronizations by freeing memory.
-    page_.reset();
+    // when page is not loaded with mmap. The destruction policy handles any necessary
+    // synchronizations (e.g., CUDA stream sync for Ellpack pages).
+    this->DestroyPage(&page_);
 
     for (std::int32_t i = 0; i < n_prefetch_batches; ++i, ++fetch_it) {
       bool restart = fetch_it == n_batches;
@@ -374,21 +371,21 @@ class SparsePageSourceImpl : public BatchIteratorImpl<S>, public FormatStreamPol
  public:
   SparsePageSourceImpl(float missing, int nthreads, bst_feature_t n_features,
                        std::shared_ptr<Cache> cache)
-      : workers_{StringView{"ext-mem"}, std::max(2, std::min(nthreads, 16)), InitNewThread{}},
-        missing_{missing},
+      : missing_{missing},
         nthreads_{nthreads},
         n_features_{n_features},
-        cache_info_{std::move(cache)} {
+        cache_info_{std::move(cache)},
+        workers_{StringView{"ext-mem"}, std::max(2, std::min(nthreads, 16)), InitNewThread{}} {
     monitor_.Init(typeid(S).name());  // not pretty, but works for basic profiling
   }
 
-  SparsePageSourceImpl(SparsePageSourceImpl const &that) = delete;
+  SparsePageSourceImpl(SparsePageSourceImpl const& that) = delete;
 
   ~SparsePageSourceImpl() override {
     // Don't orphan the threads.
     for (auto& fu : *ring_) {
       if (fu.valid()) {
-        fu.get();
+        [[maybe_unused]] auto _ = fu.get();
       }
     }
   }
@@ -400,13 +397,9 @@ class SparsePageSourceImpl : public BatchIteratorImpl<S>, public FormatStreamPol
     return *page_;
   }
 
-  [[nodiscard]] std::shared_ptr<S const> Page() const override {
-    return page_;
-  }
+  [[nodiscard]] std::shared_ptr<S const> Page() const override { return page_; }
 
-  [[nodiscard]] bool AtEnd() const override {
-    return at_end_;
-  }
+  [[nodiscard]] bool AtEnd() const override { return at_end_; }
   // Call this at the last iteration (it == n_batches).
   virtual void EndIter() {
     this->cache_info_->Commit();
@@ -454,9 +447,9 @@ class SparsePageSource : public SparsePageSourceImpl<SparsePage> {
   bst_idx_t n_batches_{0};
 
   void Fetch() final {
-    page_ = std::make_shared<SparsePage>();
     // The first round of reading, this is responsible for initialization.
     if (!this->ReadCache()) {
+      page_ = std::make_shared<SparsePage>();
       bool type_error{false};
       CHECK(proxy_);
       cpu_impl::DispatchAny(
@@ -588,7 +581,7 @@ class CSCPageSource : public PageSourceIncMixIn<CSCPage> {
  protected:
   void Fetch() final {
     if (!this->ReadCache()) {
-      auto const &csr = source_->Page();
+      auto const& csr = source_->Page();
       this->page_.reset(new CSCPage{});
       // we might be able to optimize this by merging transpose and pushcsc
       this->page_->PushCSC(csr->GetTranspose(n_features_, nthreads_));
@@ -610,7 +603,7 @@ class SortedCSCPageSource : public PageSourceIncMixIn<SortedCSCPage> {
  protected:
   void Fetch() final {
     if (!this->ReadCache()) {
-      auto const &csr = this->source_->Page();
+      auto const& csr = this->source_->Page();
       this->page_.reset(new SortedCSCPage{});
       // we might be able to optimize this by merging transpose and pushcsc
       this->page_->PushCSC(csr->GetTranspose(n_features_, nthreads_));
@@ -623,9 +616,8 @@ class SortedCSCPageSource : public PageSourceIncMixIn<SortedCSCPage> {
   }
 
  public:
-  SortedCSCPageSource(float missing, int nthreads, bst_feature_t n_features,
-                      uint32_t n_batches, std::shared_ptr<Cache> cache,
-                      std::shared_ptr<SparsePageSource> source)
+  SortedCSCPageSource(float missing, int nthreads, bst_feature_t n_features, uint32_t n_batches,
+                      std::shared_ptr<Cache> cache, std::shared_ptr<SparsePageSource> source)
       : PageSourceIncMixIn(missing, nthreads, n_features, n_batches, cache, true) {
     this->source_ = source;
     this->Fetch();

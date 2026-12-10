@@ -11,7 +11,7 @@
 #include "../common/threading_utils.h"  // for ParallelFor
 #include "xgboost/context.h"            // for Context
 #include "xgboost/json.h"               // for Json, get, Integer, Array, FromJson, ToJson, Json...
-#include "xgboost/learner.h"            // for LearnerModelParam
+#include "xgboost/learner.h"            // for LearnerModelState
 #include "xgboost/logging.h"            // for LogCheck_EQ, CHECK_EQ, CHECK
 #include "xgboost/tree_model.h"         // for RegTree
 
@@ -44,12 +44,14 @@ void Validate(GBTreeModel const& model) {
   CHECK_EQ(model.tree_info.Size(), model.param.num_trees);
   // True even if the model is empty since we should always have 0 as the first element.
   CHECK_EQ(model.iteration_indptr.back(), model.param.num_trees);
+  CHECK_LE(model.weight_drop.size(), model.trees.size());
 }
 }  // namespace
 
 void GBTreeModel::SaveModel(Json* p_out) const {
   auto& out = *p_out;
   CHECK_EQ(param.num_trees, static_cast<int>(trees.size()));
+  CHECK_LE(weight_drop.size(), trees.size());
   out["gbtree_model_param"] = ToJson(param);
   std::vector<Json> trees_json(trees.size());
 
@@ -75,6 +77,13 @@ void GBTreeModel::SaveModel(Json* p_out) const {
                  [](bst_tree_t i) { return Integer{i}; });
   out["iteration_indptr"] = Array{std::move(jiteration_indptr)};
 
+  if (!weight_drop.empty()) {
+    std::vector<Json> j_weight_drop(weight_drop.size());
+    std::transform(weight_drop.cbegin(), weight_drop.cend(), j_weight_drop.begin(),
+                   [](bst_float weight) { return Number{weight}; });
+    out["weight_drop"] = Array{std::move(j_weight_drop)};
+  }
+
   this->Cats()->Save(&out["cats"]);
 }
 
@@ -97,12 +106,16 @@ void GBTreeModel::LoadModel(Json const& in) {
 
   common::ParallelFor(param.num_trees, ctx_->Threads(), [&](auto t) {
     auto tree_id = get<Integer const>(trees_json[t]["id"]);
+    CHECK_EQ(tree_id, t);
     trees.at(tree_id).reset(new RegTree{});
     trees[tree_id]->LoadModel(trees_json[t]);
   });
 
+  auto const n_groups = learner_model_state->num_output_group;
   for (bst_tree_t i = 0; i < param.num_trees; ++i) {
-    h_tree_info[i] = get<Integer const>(tree_info_json[i]);
+    auto const group_idx = get<Integer const>(tree_info_json[i]);
+    CHECK(group_idx >= 0 && group_idx < n_groups);
+    h_tree_info[i] = static_cast<bst_target_t>(group_idx);
   }
 
   auto indptr_it = jmodel.find("iteration_indptr");
@@ -114,6 +127,15 @@ void GBTreeModel::LoadModel(Json const& in) {
                    [](Json const& v) { return get<Integer const>(v); });
   } else {
     MakeIndptr(this);
+  }
+
+  weight_drop.clear();
+  auto weight_it = jmodel.find("weight_drop");
+  if (weight_it != jmodel.cend()) {
+    auto const& j_weight_drop = get<Array const>(weight_it->second);
+    weight_drop.resize(j_weight_drop.size());
+    std::transform(j_weight_drop.cbegin(), j_weight_drop.cend(), weight_drop.begin(),
+                   [](Json const& weight) { return get<Number const>(weight); });
   }
 
   auto p_cats = std::make_shared<CatContainer>();
@@ -130,11 +152,11 @@ bst_tree_t GBTreeModel::CommitModel(TreesOneIter&& new_trees) {
   CHECK_EQ(iteration_indptr.back(), param.num_trees);
   bst_tree_t n_new_trees{0};
 
-  if (learner_model_param->IsVectorLeaf()) {
+  if (learner_model_state->IsVectorLeaf()) {
     n_new_trees += new_trees.front().size();
     this->CommitModelGroup(std::move(new_trees.front()), 0);
   } else {
-    for (bst_target_t gidx{0}; gidx < learner_model_param->OutputLength(); ++gidx) {
+    for (bst_target_t gidx{0}; gidx < learner_model_state->OutputLength(); ++gidx) {
       n_new_trees += new_trees[gidx].size();
       this->CommitModelGroup(std::move(new_trees[gidx]), gidx);
     }

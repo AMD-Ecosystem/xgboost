@@ -20,7 +20,37 @@
 namespace xgboost {
 namespace tree {
 struct MultiTargetTreeView;
-}
+using CatWordT = std::uint32_t;
+
+/** @brief Split metadata; a nonempty category span marks a categorical split. */
+struct SplitInfo {
+  bst_node_t nidx;
+  bst_feature_t fidx;
+  float cond;
+  bool default_left;
+  common::Span<CatWordT const> categories{};
+};
+
+/** @brief Unscaled split weight and coverage for a node. */
+template <typename Weight>
+struct ExpandNodeStat {
+  Weight weight;
+  double sum_hess;
+};
+
+/** @brief Inputs for expanding a leaf, independent of prediction-leaf finalization. */
+template <typename Weight>
+struct ExpandData {
+  SplitInfo split;
+  ExpandNodeStat<Weight> parent;
+  ExpandNodeStat<Weight> left;
+  ExpandNodeStat<Weight> right;
+  float loss_chg;
+};
+
+/** @brief Batch of vector expansions, with weight/category spans on the context's device. */
+using ExpandBatch = std::vector<ExpandData<common::Span<float const>>>;
+}  // namespace tree
 struct TreeParam;
 
 /**
@@ -30,6 +60,7 @@ struct TreeParam;
  * between base weights and leaf weights. The former is the weight calculated from split
  * gradient, and the later is the weight calculated from value gradient and used as
  * outputs. Every node has a base weight, but only leaves have leaf weights.
+ * Base weights are stored before applying the learning rate; leaf weights include it.
  *
  * To access the leaf weights, we re-use the right child to store leaf indices. For split
  * nodes, the `right_` member stores their right child node indices, for leaf nodes, the
@@ -68,13 +99,6 @@ class MultiTargetTree : public Model {
     auto v = this->weights_.ConstHostSpan().subspan(beg, this->NumSplitTargets());
     return linalg::MakeTensorView(DeviceOrd::CPU(), v, v.size());
   }
-  // Unlike the const version, `NumSplitTargets` is not reliable if the tree can change.
-  [[nodiscard]] linalg::VectorView<float> NodeWeight(bst_node_t nidx,
-                                                     bst_target_t n_split_targets) {
-    auto beg = nidx * n_split_targets;
-    auto v = this->weights_.HostSpan().subspan(beg, n_split_targets);
-    return linalg::MakeTensorView(DeviceOrd::CPU(), v, v.size());
-  }
   [[nodiscard]] bst_node_t LeafIdx(bst_node_t nidx) const { return this->RightChild(nidx); }
 
  public:
@@ -87,22 +111,17 @@ class MultiTargetTree : public Model {
   /**
    * @brief Set the weight and statistics for the root.
    *
-   * @param weight   The weight vector for the root node.
+   * @param weight   The weight vector for the root node, before applying the learning rate.
    * @param sum_hess The sum of hessians for the root node (coverage).
    */
   void SetRoot(linalg::VectorView<float const> weight, float sum_hess);
-  /**
-   * @brief Expand a leaf into split node.
-   */
-  void Expand(bst_node_t nidx, bst_feature_t split_idx, float split_cond, bool default_left,
-              linalg::VectorView<float const> base_weight,
-              linalg::VectorView<float const> left_weight,
-              linalg::VectorView<float const> right_weight, float loss_chg, float sum_hess,
-              float left_sum, float right_sum);
-  /** @see RegTree::SetLeaves */
-  void SetLeaves(std::vector<bst_node_t> leaves, common::Span<float const> weights);
-  /** @brief Copy base weight into leaf weight for a non-reduced multi-target tree. */
-  void SetLeaves();
+  /** @brief Expand a batch of leaves using unscaled parent and child weights. */
+  void Expand(Context const* ctx, tree::ExpandBatch const& batch);
+  /** @see RegTree::FinalizeLeaves */
+  void FinalizeLeaves(common::Span<bst_node_t const> leaves, common::Span<float const> weights,
+                      float learning_rate);
+  /** @brief Scale base weights into prediction leaf weights for a non-reduced tree. */
+  void FinalizeLeaves(float learning_rate);
 
   [[nodiscard]] bool IsLeaf(bst_node_t nidx) const {
     return left_.ConstHostVector()[nidx] == InvalidNodeId();

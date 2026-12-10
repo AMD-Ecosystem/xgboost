@@ -8,8 +8,7 @@
 #include <cstddef>    // for size_t
 #include <cstdint>    // for uint32_t, int32_t
 #include <memory>     // for allocator, unique_ptr, make_unique, shared_ptr
-#include <ostream>    // for operator<<, basic_ostream, char_traits
-#include <utility>    // for move
+#include <utility>    // for move, pair
 #include <vector>     // for vector
 
 #include "../collective/aggregator.h"        // for GlobalSum
@@ -24,8 +23,8 @@
 #include "dmlc/registry.h"                   // for DMLC_REGISTRY_FILE_TAG
 #include "driver.h"                          // for Driver
 #include "fit_stump.h"                       // for SumGradients
-#include "hist/evaluate_splits.h"            // for HistEvaluator, HistMultiEvaluator, UpdatePre...
-#include "hist/expand_entry.h"               // for MultiExpandEntry, CPUExpandEntry
+#include "hist/evaluate_splits.h"            // for HistEvaluator
+#include "hist/expand_entry.h"               // for CPUExpandEntry
 #include "hist/hist_cache.h"                 // for BoundedHistCollection
 #include "hist/hist_param.h"                 // for HistMakerTrainParam
 #include "hist/histogram.h"                  // for MultiHistogramBuilder
@@ -40,7 +39,6 @@
 #include "xgboost/linalg.h"                  // for MatrixView, TensorView, All, Matrix, Empty
 #include "xgboost/logging.h"                 // for LogCheck_EQ, CHECK_EQ, CHECK, LogCheck_GE
 #include "xgboost/span.h"                    // for Span, operator!=, SpanIterator
-#include "xgboost/string_view.h"             // for operator<<
 #include "xgboost/task.h"                    // for ObjInfo
 #include "xgboost/tree_model.h"              // for RegTree, MTNotImplemented, RTreeNodeStat
 #include "xgboost/tree_updater.h"            // for TreeUpdater, TreeUpdaterReg, XGBOOST_REGISTE...
@@ -91,14 +89,26 @@ void CheckPartitionerLeaves(std::vector<CommonRowPartitioner> const &partitioner
   }
 }
 
-template <typename ExpandEntry, typename Updater>
+std::pair<double, double> ChildHessians(CPUExpandEntry const &entry) {
+  double left{0.0}, right{0.0};
+  auto n_targets = entry.split.left_sum.size();
+  for (std::size_t t = 0; t < n_targets; ++t) {
+    left += entry.split.left_sum[t].GetHess();
+    right += entry.split.right_sum[t].GetHess();
+  }
+  // Match the normalized Hessian trace used by the multi-target split evaluator.
+  auto k = static_cast<double>(n_targets);
+  return {left / k, right / k};
+}
+
+template <typename Updater>
 void UpdateTree(common::Monitor *monitor, linalg::MatrixView<GradientPair const> gpair,
                 Updater *updater, DMatrix *p_fmat, TrainParam const *param,
                 HostDeviceVector<bst_node_t> *p_out_position, RegTree *p_tree) {
   monitor->Start(__func__);
   updater->InitData(p_fmat, p_tree, gpair);
 
-  Driver<ExpandEntry> driver{*param};
+  Driver<CPUExpandEntry> driver{ScaleMinSplitLoss(*param, gpair.Shape(1), p_tree->NumTargets())};
   auto const &tree = *p_tree;
   driver.Push(updater->InitRoot(p_fmat, gpair, p_tree));
   auto expand_set = driver.Pop();
@@ -114,32 +124,34 @@ void UpdateTree(common::Monitor *monitor, linalg::MatrixView<GradientPair const>
    */
   while (!expand_set.empty()) {
     // candidates that can be further splited.
-    std::vector<ExpandEntry> valid_candidates;
+    std::vector<CPUExpandEntry> valid_candidates;
     // candidaates that can be applied.
-    std::vector<ExpandEntry> applied;
+    std::vector<CPUExpandEntry> applied;
     for (auto const &candidate : expand_set) {
       updater->ApplyTreeSplit(candidate, p_tree);
       CHECK_GT(p_tree->LeftChild(candidate.nid), candidate.nid);
       applied.push_back(candidate);
-      if (driver.IsChildValid(candidate)) {
+      auto [left_hess, right_hess] = ChildHessians(candidate);
+      if (driver.IsChildValid(candidate, left_hess, right_hess)) {
         valid_candidates.emplace_back(candidate);
       }
     }
 
     updater->UpdatePosition(p_fmat, p_tree, applied);
 
-    std::vector<ExpandEntry> best_splits;
+    std::vector<CPUExpandEntry> best_splits;
     if (!valid_candidates.empty()) {
       updater->BuildHistogram(p_fmat, p_tree, valid_candidates, gpair);
       for (auto const &candidate : valid_candidates) {
         auto left_child_nidx = tree.LeftChild(candidate.nid);
         auto right_child_nidx = tree.RightChild(candidate.nid);
-        ExpandEntry l_best{left_child_nidx, tree.GetDepth(left_child_nidx)};
-        ExpandEntry r_best{right_child_nidx, tree.GetDepth(right_child_nidx)};
+        auto child_depth = candidate.depth + 1;
+        CPUExpandEntry l_best{left_child_nidx, child_depth};
+        CPUExpandEntry r_best{right_child_nidx, child_depth};
         best_splits.push_back(l_best);
         best_splits.push_back(r_best);
       }
-      updater->EvaluateSplits(p_fmat, p_tree, &best_splits);
+      updater->EvaluateSplits(p_fmat, &best_splits);
     }
     driver.Push(best_splits.begin(), best_splits.end());
     expand_set = driver.Pop();
@@ -160,7 +172,7 @@ class MultiTargetHistBuilder {
   TrainParam const *param_{nullptr};
   HistMakerTrainParam const *hist_param_{nullptr};
   std::shared_ptr<common::ColumnSampler> col_sampler_;
-  std::unique_ptr<HistMultiEvaluator> evaluator_;
+  std::unique_ptr<HistEvaluator> evaluator_;
   // Histogram builder for each target.
   std::unique_ptr<MultiHistogramBuilder> histogram_builder_;
   Context const *ctx_{nullptr};
@@ -172,7 +184,7 @@ class MultiTargetHistBuilder {
 
  public:
   void UpdatePosition(DMatrix *p_fmat, RegTree const *p_tree,
-                      std::vector<MultiExpandEntry> const &applied) {
+                      std::vector<CPUExpandEntry> const &applied) {
     monitor_->Start(__func__);
     std::size_t page_id{0};
     for (auto const &page : p_fmat->GetBatches<GHistIndexMatrix>(ctx_, HistBatch(this->param_))) {
@@ -183,7 +195,7 @@ class MultiTargetHistBuilder {
     monitor_->Stop(__func__);
   }
 
-  void ApplyTreeSplit(MultiExpandEntry const &candidate, RegTree *p_tree) {
+  void ApplyTreeSplit(CPUExpandEntry const &candidate, RegTree *p_tree) {
     this->evaluator_->ApplyTreeSplit(candidate, p_tree);
   }
 
@@ -200,71 +212,80 @@ class MultiTargetHistBuilder {
       } else {
         CHECK_EQ(n_total_bins, page.cut.TotalBins());
       }
-      if (page.cut.HasCategorical()) {
-        LOG(FATAL) << "Categorical features" << MTNotImplemented();
-      }
       if (page_idx < partitioner_.size()) {
-        partitioner_[page_idx].Reset(ctx_, page.Size(), page.base_rowid,
-                                     p_fmat->Info().IsColumnSplit());
+        partitioner_[page_idx].Reset(ctx_, page.Size(), page.base_rowid);
       } else {
-        partitioner_.emplace_back(ctx_, page.Size(), page.base_rowid,
-                                  p_fmat->Info().IsColumnSplit());
+        partitioner_.emplace_back(ctx_, page.Size(), page.base_rowid);
       }
       page_idx++;
     }
     partitioner_.resize(page_idx);
 
     bst_target_t n_targets = gpair.Shape(1);
-    histogram_builder_ = std::make_unique<MultiHistogramBuilder>();
+    if (!histogram_builder_) {
+      histogram_builder_ = std::make_unique<MultiHistogramBuilder>();
+    }
     histogram_builder_->Reset(ctx_, n_total_bins, n_targets, HistBatch(param_),
-                              collective::IsDistributed(), p_fmat->Info().IsColumnSplit(),
-                              hist_param_);
+                              collective::IsDistributed(), hist_param_);
 
-    evaluator_ = std::make_unique<HistMultiEvaluator>(ctx_, p_fmat->Info(), param_, col_sampler_);
+    evaluator_ =
+        std::make_unique<HistEvaluator>(ctx_, p_fmat->Info(), param_, n_targets, col_sampler_);
     p_last_tree_ = p_tree;
     monitor_->Stop(__func__);
   }
 
-  MultiExpandEntry InitRoot(DMatrix *p_fmat, linalg::MatrixView<GradientPair const> gpair,
-                            RegTree *p_tree) {
+  CPUExpandEntry InitRoot(DMatrix *p_fmat, linalg::MatrixView<GradientPair const> gpair,
+                          RegTree *p_tree) {
     monitor_->Start(__func__);
-    MultiExpandEntry best;
+    CPUExpandEntry best;
     best.nid = RegTree::kRoot;
     best.depth = 0;
-
-    auto n_targets = gpair.Shape(1);
-    auto root_sum = linalg::Empty<GradientPairPrecise>(ctx_, n_targets);
-    cpu_impl::SumGradients(ctx_, gpair, root_sum.HostView());
-    auto h_root_sum = root_sum.HostView();
-    CHECK(h_root_sum.CContiguous());
-    auto rc = collective::GlobalSum(
-        ctx_, p_fmat->Info(),
-        linalg::MakeVec(reinterpret_cast<double *>(h_root_sum.Values().data()),
-                        h_root_sum.Size() * 2));
-    collective::SafeColl(rc);
 
     histogram_builder_->BuildRootHist(p_fmat, p_tree->HostMtView(), partitioner_, gpair, best,
                                       HistBatch(param_));
 
+    auto n_targets = gpair.Shape(1);
+    auto root_sum = linalg::Empty<GradientPairPrecise>(ctx_, n_targets);
+    auto h_root_sum = root_sum.HostView();
+    if (p_fmat->IsDense() && !collective::IsDistributed()) {
+      // Without missing values, each feature histogram contains the full root sum.
+      auto const &gmat = *(p_fmat->GetBatches<GHistIndexMatrix>(ctx_, HistBatch(param_)).begin());
+      auto const &ptr = gmat.cut.Ptrs();
+      CHECK_GE(ptr.size(), 2);
+      for (bst_target_t t{0}; t < n_targets; ++t) {
+        auto hist = histogram_builder_->Histogram(t)[RegTree::kRoot];
+        h_root_sum(t) = GradientPairPrecise{};
+        for (auto i = ptr[0]; i < ptr[1]; ++i) {
+          h_root_sum(t) += hist[i];
+        }
+      }
+    } else {
+      // Local density can differ between workers, so all distributed workers reduce gradients.
+      cpu_impl::SumGradients(ctx_, gpair, h_root_sum);
+      CHECK(h_root_sum.CContiguous());
+      auto rc = collective::GlobalSum(
+          ctx_, linalg::MakeVec(reinterpret_cast<double *>(h_root_sum.Values().data()),
+                                h_root_sum.Size() * 2));
+      collective::SafeColl(rc);
+    }
+
     auto weight = evaluator_->InitRoot(h_root_sum);
-    auto weight_t = weight.HostView();
-    std::transform(linalg::cbegin(weight_t), linalg::cend(weight_t), linalg::begin(weight_t),
-                   [&](float w) { return w * param_->learning_rate; });
 
     // Compute root sum_hess by summing hessians across all targets
     float root_sum_hess = 0.0f;
     for (bst_target_t t{0}; t < n_targets; ++t) {
       root_sum_hess += static_cast<float>(h_root_sum(t).GetHess());
     }
-    p_tree->SetRoot(weight_t, root_sum_hess);
+    p_tree->SetRoot(weight.HostView(), root_sum_hess);
     std::vector<BoundedHistCollection const *> hists;
-    std::vector<MultiExpandEntry> nodes{{RegTree::kRoot, 0}};
+    std::vector<CPUExpandEntry> nodes{{RegTree::kRoot, 0}};
 
     for (bst_target_t t{0}; t < n_targets; ++t) {
       hists.push_back(&(*histogram_builder_).Histogram(t));
     }
+    auto ft = p_fmat->Info().feature_types.ConstHostSpan();
     for (auto const &gmat : p_fmat->GetBatches<GHistIndexMatrix>(ctx_, HistBatch(param_))) {
-      evaluator_->EvaluateSplits(*p_tree, hists, gmat.cut, &nodes);
+      evaluator_->EvaluateSplits(hists, gmat.cut, ft, &nodes);
       break;
     }
     monitor_->Stop(__func__);
@@ -273,7 +294,7 @@ class MultiTargetHistBuilder {
   }
 
   void BuildHistogram(DMatrix *p_fmat, RegTree const *p_tree,
-                      std::vector<MultiExpandEntry> const &valid_candidates,
+                      std::vector<CPUExpandEntry> const &valid_candidates,
                       linalg::MatrixView<GradientPair const> gpair) {
     monitor_->Start(__func__);
     histogram_builder_->BuildHistLeftRight(ctx_, p_fmat, p_tree->HostMtView(), partitioner_,
@@ -281,8 +302,7 @@ class MultiTargetHistBuilder {
     monitor_->Stop(__func__);
   }
 
-  void EvaluateSplits(DMatrix *p_fmat, RegTree const *p_tree,
-                      std::vector<MultiExpandEntry> *best_splits) {
+  void EvaluateSplits(DMatrix *p_fmat, std::vector<CPUExpandEntry> *best_splits) {
     monitor_->Start(__func__);
     std::vector<BoundedHistCollection const *> hists;
     // Use histogram builder's number of targets (may differ from tree for reduced gradient)
@@ -290,8 +310,9 @@ class MultiTargetHistBuilder {
     for (bst_target_t t{0}; t < n_targets; ++t) {
       hists.push_back(&(*histogram_builder_).Histogram(t));
     }
+    auto ft = p_fmat->Info().feature_types.ConstHostSpan();
     for (auto const &gmat : p_fmat->GetBatches<GHistIndexMatrix>(ctx_, HistBatch(param_))) {
-      evaluator_->EvaluateSplits(*p_tree, hists, gmat.cut, best_splits);
+      evaluator_->EvaluateSplits(hists, gmat.cut, ft, best_splits);
       break;
     }
     monitor_->Stop(__func__);
@@ -309,13 +330,14 @@ class MultiTargetHistBuilder {
   }
 
   /**
-   * @brief Calculate leaf weights using value gradient.
+   * @brief Calculate output weights using value gradients and finalize prediction leaves.
    *
-   * This method supports reduced gradient. Weights in p_tree are calculated using split
-   * gradient during tree building. This function replaces those weights with new weights
-   * calculated from value gradient.
+   * Split-gradient base weights remain unchanged. The tree applies the learning rate when
+   * storing the output weights.
    */
-  void ExpandTreeLeaf(linalg::Matrix<GradientPair> const &full_grad, RegTree *p_tree) {
+  void FinalizeLeafWeights(linalg::Matrix<GradientPair> const &full_grad, RegTree *p_tree) {
+    CHECK(p_last_fmat_);
+    CHECK_EQ(full_grad.Shape(1), p_tree->NumTargets());
     auto tree = p_tree->HostMtView();
     auto n_targets = p_tree->NumTargets();
     auto value_gpair = full_grad.HostView();
@@ -350,39 +372,46 @@ class MultiTargetHistBuilder {
           n_leaves, [&](std::size_t leaf_idx) { return part[leaves_idx[leaf_idx]].Size(); }, 1024);
       // when Size() is 0 (node has no rows in a partition), no blocks are created for
       // that leaf and the lambda is never called.
-      common::ParallelFor2d(space, n_threads, [&](std::size_t leaf_idx, common::Range1d r) {
-        auto const &node = part[leaves_idx[leaf_idx]];
-        auto tidx = omp_get_thread_num();
-        // Sum gradients for rows in this leaf (row indices are global)
-        for (auto it = node.begin() + r.begin(); it != node.begin() + r.end(); ++it) {
-          for (bst_target_t t = 0; t < n_targets; ++t) {
-            h_leaf_sums_tloc(tidx, leaf_idx, t) += GradientPairPrecise{value_gpair(*it, t)};
-          }
-        }
-      });
+      common::ParallelFor2d(
+          space, n_threads,
+          common::WithWorker([&](std::size_t leaf_idx, common::Range1d r, common::Worker worker) {
+            auto const &node = part[leaves_idx[leaf_idx]];
+            auto tidx = worker.Id();
+            // Sum gradients for rows in this leaf (row indices are global)
+            for (auto it = node.begin() + r.begin(); it != node.begin() + r.end(); ++it) {
+              for (bst_target_t t = 0; t < n_targets; ++t) {
+                h_leaf_sums_tloc(tidx, leaf_idx, t) += GradientPairPrecise{value_gpair(*it, t)};
+              }
+            }
+          }));
     }
 
     // Reduce thread-local sums: [n_threads, n_leaves, n_targets] -> [n_leaves, n_targets]
     auto leaf_sums = ReduceToRows(ctx_, h_leaf_sums_tloc);
     auto h_leaf_sums = leaf_sums.HostView();
+    CHECK(h_leaf_sums.CContiguous());
+    auto rc = collective::GlobalSum(
+        ctx_, linalg::MakeVec(reinterpret_cast<double *>(h_leaf_sums.Values().data()),
+                              h_leaf_sums.Size() * 2));
+    collective::SafeColl(rc);
 
     // Calculate weights for each leaf
     linalg::Matrix<float> weights = linalg::Empty<float>(ctx_, n_leaves, n_targets);
     auto h_weights = weights.HostView();
-    auto eta = this->param_->learning_rate;
+    auto evaluator = this->evaluator_->Evaluator();
 
     common::ParallelFor(n_leaves, n_threads, [&](auto leaf_idx) {
       auto grad_sum = h_leaf_sums.Slice(leaf_idx, linalg::All());
       auto weight = h_weights.Slice(leaf_idx, linalg::All());
-      CalcWeight(*param_, grad_sum, eta, weight);
+      evaluator.CalcWeight(leaves_idx[leaf_idx], *param_, grad_sum, weight);
     });
 
     // Set leaf weights
-    p_tree->SetLeaves(leaves_idx, h_weights.Values());
+    p_tree->FinalizeLeaves(leaves_idx, h_weights.Values(), this->param_->learning_rate);
   }
 
  public:
-  explicit MultiTargetHistBuilder(Context const *ctx, MetaInfo const &info, TrainParam const *param,
+  explicit MultiTargetHistBuilder(Context const *ctx, TrainParam const *param,
                                   HistMakerTrainParam const *hist_param,
                                   std::shared_ptr<common::ColumnSampler> column_sampler,
                                   common::Monitor *monitor)
@@ -390,24 +419,8 @@ class MultiTargetHistBuilder {
         param_{param},
         hist_param_{hist_param},
         col_sampler_{std::move(column_sampler)},
-        evaluator_{std::make_unique<HistMultiEvaluator>(ctx, info, param, col_sampler_)},
         ctx_{ctx} {
     monitor_->Init(__func__);
-  }
-
-  bool UpdatePredictionCache(DMatrix const *p_fmat, common::Span<bst_node_t const> node_position,
-                             linalg::MatrixView<float> out_preds) const {
-    // p_last_fmat_ is a valid pointer as long as UpdatePredictionCache() is called in
-    // conjunction with Update().
-    if (!p_last_fmat_ || !p_last_tree_ || p_fmat != p_last_fmat_) {
-      return false;
-    }
-    monitor_->Start(__func__);
-    CHECK_EQ(out_preds.Size(), p_fmat->Info().num_row_ * p_last_tree_->NumTargets());
-    CHECK_EQ(node_position.size(), p_fmat->Info().num_row_);
-    UpdatePredictionCacheImpl(ctx_, p_last_tree_, node_position, out_preds);
-    monitor_->Stop(__func__);
-    return true;
   }
 };
 
@@ -439,26 +452,10 @@ class HistUpdater {
         param_{param},
         hist_param_{hist_param},
         col_sampler_{std::move(column_sampler)},
-        evaluator_{std::make_unique<HistEvaluator>(ctx, param, fmat->Info(), col_sampler_)},
         p_last_fmat_(fmat),
         histogram_builder_{new MultiHistogramBuilder},
         ctx_{ctx} {
     monitor_->Init(__func__);
-  }
-
-  bool UpdatePredictionCache(DMatrix const *data, common::Span<bst_node_t const> node_position,
-                             linalg::MatrixView<float> out_preds) const {
-    // p_last_fmat_ is a valid pointer as long as UpdatePredictionCache() is called in
-    // conjunction with Update().
-    if (!p_last_fmat_ || !p_last_tree_ || data != p_last_fmat_) {
-      return false;
-    }
-    monitor_->Start(__func__);
-    CHECK_EQ(out_preds.Size(), data->Info().num_row_);
-    CHECK_EQ(node_position.size(), data->Info().num_row_);
-    UpdatePredictionCacheImpl(ctx_, p_last_tree_, node_position, out_preds);
-    monitor_->Stop(__func__);
-    return true;
   }
 
  public:
@@ -474,29 +471,26 @@ class HistUpdater {
         CHECK_EQ(n_total_bins, page.cut.TotalBins());
       }
       if (page_idx < partitioner_.size()) {
-        partitioner_[page_idx].Reset(this->ctx_, page.Size(), page.base_rowid,
-                                     fmat->Info().IsColumnSplit());
+        partitioner_[page_idx].Reset(this->ctx_, page.Size(), page.base_rowid);
       } else {
-        partitioner_.emplace_back(this->ctx_, page.Size(), page.base_rowid,
-                                  fmat->Info().IsColumnSplit());
+        partitioner_.emplace_back(this->ctx_, page.Size(), page.base_rowid);
       }
       page_idx++;
     }
     partitioner_.resize(page_idx);
     histogram_builder_->Reset(ctx_, n_total_bins, 1, HistBatch(param_), collective::IsDistributed(),
-                              fmat->Info().IsColumnSplit(), hist_param_);
+                              hist_param_);
     evaluator_ = std::make_unique<HistEvaluator>(ctx_, this->param_, fmat->Info(), col_sampler_);
     p_last_tree_ = p_tree;
     monitor_->Stop(__func__);
   }
 
-  void EvaluateSplits(DMatrix *p_fmat, RegTree const *p_tree,
-                      std::vector<CPUExpandEntry> *best_splits) {
+  void EvaluateSplits(DMatrix *p_fmat, std::vector<CPUExpandEntry> *best_splits) {
     monitor_->Start(__func__);
     auto const &histograms = histogram_builder_->Histogram(0);
     auto ft = p_fmat->Info().feature_types.ConstHostSpan();
     for (auto const &gmat : p_fmat->GetBatches<GHistIndexMatrix>(ctx_, HistBatch(param_))) {
-      evaluator_->EvaluateSplits(histograms, gmat.cut, ft, *p_tree, best_splits);
+      evaluator_->EvaluateSplits(histograms, gmat.cut, ft, best_splits);
       break;
     }
     monitor_->Stop(__func__);
@@ -537,22 +531,19 @@ class HistUpdater {
         for (auto const &grad : gpair_h) {
           grad_stat.Add(grad.GetGrad(), grad.GetHess());
         }
-        auto rc = collective::GlobalSum(ctx_, p_fmat->Info(),
-                                        linalg::MakeVec(reinterpret_cast<double *>(&grad_stat), 2));
+        auto rc =
+            collective::GlobalSum(ctx_, linalg::MakeVec(reinterpret_cast<double *>(&grad_stat), 2));
         collective::SafeColl(rc);
       }
 
       auto weight = evaluator_->InitRoot(GradStats{grad_stat});
-      p_tree->Stat(RegTree::kRoot).sum_hess = grad_stat.GetHess();
-      p_tree->Stat(RegTree::kRoot).base_weight = weight;
-      (*p_tree)[RegTree::kRoot].SetLeaf(param_->learning_rate * weight);
+      p_tree->SetRoot(weight, grad_stat.GetHess());
 
       std::vector<CPUExpandEntry> entries{node};
       monitor_->Start("EvaluateSplits");
       auto ft = p_fmat->Info().feature_types.ConstHostSpan();
       for (auto const &gmat : p_fmat->GetBatches<GHistIndexMatrix>(ctx_, HistBatch(param_))) {
-        evaluator_->EvaluateSplits(histogram_builder_->Histogram(0), gmat.cut, ft, *p_tree,
-                                   &entries);
+        evaluator_->EvaluateSplits(histogram_builder_->Histogram(0), gmat.cut, ft, &entries);
         break;
       }
       monitor_->Stop("EvaluateSplits");
@@ -606,9 +597,12 @@ class QuantileHistMaker : public TreeUpdater {
   HistMakerTrainParam hist_param_;
 
  public:
-  explicit QuantileHistMaker(Context const *ctx, ObjInfo const *) : TreeUpdater{ctx} {}
+  explicit QuantileHistMaker(Context const *ctx, ObjInfo const *)
+      : TreeUpdater{ctx}, column_sampler_{std::make_shared<common::ColumnSampler>()} {}
 
-  void Configure(Args const &args) override { hist_param_.UpdateAllowUnknown(args); }
+  std::set<std::string> Configure(Args const &args) override {
+    return UpdateAndGetUsedParameters(&hist_param_, args);
+  }
   void LoadConfig(Json const &in) override {
     auto const &config = get<Object const>(in);
     FromJson(config.at("hist_train_param"), &hist_param_);
@@ -623,21 +617,11 @@ class QuantileHistMaker : public TreeUpdater {
   void Update(TrainParam const *param, GradientContainer *in_gpair, DMatrix *p_fmat,
               common::Span<HostDeviceVector<bst_node_t>> out_position,
               const std::vector<RegTree *> &trees) override {
-    if (!column_sampler_) {
-      column_sampler_ = common::MakeColumnSampler(ctx_);
-    }
-
     if (trees.front()->IsMultiTarget()) {
       CHECK(hist_param_.GetInitialised());
-      if (!param->monotone_constraints.empty()) {
-        LOG(FATAL) << "Monotonic constraint" << MTNotImplemented();
-      }
-      if (!param->interaction_constraints.empty()) {
-        LOG(FATAL) << "Interaction constraint" << MTNotImplemented();
-      }
       if (!p_mtimpl_) {
-        this->p_mtimpl_ = std::make_unique<MultiTargetHistBuilder>(
-            ctx_, p_fmat->Info(), param, &hist_param_, column_sampler_, &monitor_);
+        this->p_mtimpl_ = std::make_unique<MultiTargetHistBuilder>(ctx_, param, &hist_param_,
+                                                                   column_sampler_, &monitor_);
       }
     } else {
       CHECK(hist_param_.GetInitialised());
@@ -654,7 +638,7 @@ class QuantileHistMaker : public TreeUpdater {
     linalg::Matrix<GradientPair> sample_out;
     auto h_sample_out = h_gpair;
     auto need_copy = [&] {
-      return trees.size() > 1 || n_targets > 1;
+      return trees.size() > 1 || n_targets > 1 || in_gpair->HasValueGrad();
     };
     if (need_copy()) {
       // allocate buffer
@@ -671,48 +655,30 @@ class QuantileHistMaker : public TreeUpdater {
       sampler.Sample(ctx_, h_sample_out);
       auto *h_out_position = &out_position[tree_it - trees.begin()];
       if ((*tree_it)->IsMultiTarget()) {
-        UpdateTree<MultiExpandEntry>(&monitor_, h_sample_out, p_mtimpl_.get(), p_fmat, param,
-                                     h_out_position, *tree_it);
-        if (in_gpair->HasValueGrad()) {
-          // Copy the value gradient and apply sampling mask from split gradient
-          auto value_grad = linalg::Empty<GradientPair>(ctx_, in_gpair->value_gpair.Shape(0),
-                                                        in_gpair->value_gpair.Shape(1));
-          auto h_value_grad = value_grad.HostView();
-          auto h_value_grad_in = in_gpair->value_gpair.HostView();
-          std::copy(linalg::cbegin(h_value_grad_in), linalg::cend(h_value_grad_in),
-                    linalg::begin(h_value_grad));
-          sampler.ApplySampling(ctx_, h_sample_out, &value_grad);
-          // Refresh the leaf weights.
-          p_mtimpl_->ExpandTreeLeaf(value_grad, *tree_it);
-        } else {
-          (*tree_it)->GetMultiTargetTree()->SetLeaves();
-        }
+        UpdateTree(&monitor_, h_sample_out, p_mtimpl_.get(), p_fmat, param, h_out_position,
+                   *tree_it);
       } else {
-        UpdateTree<CPUExpandEntry>(&monitor_, h_sample_out, p_impl_.get(), p_fmat, param,
-                                   h_out_position, *tree_it);
+        UpdateTree(&monitor_, h_sample_out, p_impl_.get(), p_fmat, param, h_out_position, *tree_it);
+      }
+
+      if (in_gpair->HasValueGrad()) {
+        CHECK((*tree_it)->IsMultiTarget());
+        // Copy the value gradient and replay sampling from the original split gradient.
+        auto value_grad = linalg::Empty<GradientPair>(ctx_, in_gpair->value_gpair.Shape(0),
+                                                      in_gpair->value_gpair.Shape(1));
+        auto h_value_grad = value_grad.HostView();
+        auto h_value_grad_in = in_gpair->value_gpair.HostView();
+        std::copy(linalg::cbegin(h_value_grad_in), linalg::cend(h_value_grad_in),
+                  linalg::begin(h_value_grad));
+        sampler.ApplySampling(ctx_, h_gpair, &value_grad);
+        p_mtimpl_->FinalizeLeafWeights(value_grad, *tree_it);
+      } else {
+        (*tree_it)->FinalizeLeaves(param->learning_rate);
       }
 
       hist_param_.CheckTreesSynchronized(ctx_, *tree_it);
     }
   }
-
-  bool UpdatePredictionCache(DMatrix const *p_fmat,
-                             common::Span<HostDeviceVector<bst_node_t>> node_position,
-                             linalg::MatrixView<float> out_preds) override {
-    if (node_position.size() > 1) {
-      return false;
-    }
-    auto position = node_position.front().ConstHostSpan();
-    if (out_preds.Shape(1) > 1) {
-      CHECK(p_mtimpl_);
-      return p_mtimpl_->UpdatePredictionCache(p_fmat, position, out_preds);
-    } else {
-      CHECK(p_impl_);
-      return p_impl_->UpdatePredictionCache(p_fmat, position, out_preds);
-    }
-  }
-
-  [[nodiscard]] bool HasNodePosition() const override { return true; }
 };
 
 XGBOOST_REGISTER_TREE_UPDATER(QuantileHistMaker, "grow_quantile_histmaker")

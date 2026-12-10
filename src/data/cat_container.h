@@ -12,6 +12,7 @@
 #include <vector>   // for vector
 
 #include "../common/categorical.h"       // for AsCat
+#include "../common/math.h"              // for CheckNAN
 #include "../encoder/ordinal.h"          // for CatStrArrayView
 #include "../encoder/types.h"            // for Overloaded
 #include "entry.h"                       // for COOTuple
@@ -29,6 +30,7 @@
 #define XGB_CAT_ENTRY ::xgboost::Entry
 #define XGB_CAT_AS_CAT ::xgboost::common::AsCat
 #define XGB_CAT_GET_VALUE_T ::xgboost::common::GetValueT
+#define XGB_CAT_CHECK_NAN ::xgboost::common::CheckNAN
 #else
 #define XGB_CAT_CTX Context
 #define XGB_CAT_SPAN common::Span
@@ -37,6 +39,7 @@
 #define XGB_CAT_ENTRY Entry
 #define XGB_CAT_AS_CAT common::AsCat
 #define XGB_CAT_GET_VALUE_T common::GetValueT
+#define XGB_CAT_CHECK_NAN common::CheckNAN
 #endif
 
 namespace xgboost {
@@ -98,12 +101,11 @@ struct CatContainerImpl {
   void Finalize() {
     this->columns_v.clear();
     for (auto const& col : this->columns) {
-      std::visit(enc::Overloaded{[this](CatStrArray const& str) {
-                                   this->columns_v.emplace_back(enc::CatStrArrayView(str));
-                                 },
-                                 [this](auto&& values) {
-                                   this->columns_v.emplace_back(XGB_CAT_SPAN{values});
-                                 }},
+      std::visit(enc::Overloaded{
+                     [this](CatStrArray const& str) {
+                       this->columns_v.emplace_back(enc::CatStrArrayView(str));
+                     },
+                     [this](auto&& values) { this->columns_v.emplace_back(XGB_CAT_SPAN{values}); }},
                  col);
     }
   }
@@ -146,6 +148,7 @@ class CatContainer {
     this->feature_segments_.Copy(that.feature_segments_);
 
     this->n_total_cats_ = that.n_total_cats_;
+    this->is_ref_ = that.is_ref_;
 
     if (!device.IsCPU()) {
       // Pull to device
@@ -255,6 +258,7 @@ struct CatAccessor {
   [[nodiscard]] XGBOOST_DEVICE T operator()(T fvalue, Fidx f_idx) const {
     if (!enc.Empty() && !enc[f_idx].empty()) {
       auto f_mapping = enc[f_idx];
+      if (XGB_CAT_CHECK_NAN(fvalue)) return fvalue;  // keep missing values missing
       auto cat_idx = XGB_CAT_AS_CAT(fvalue);
       if (cat_idx >= 0 && cat_idx < XGB_CAT_AS_CAT(f_mapping.size())) {
         fvalue = f_mapping.data()[cat_idx];

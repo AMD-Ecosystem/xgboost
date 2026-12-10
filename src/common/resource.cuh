@@ -1,13 +1,13 @@
 /**
- * Copyright 2024-2025, XGBoost Contributors
+ * Copyright 2024-2026, XGBoost Contributors
  */
 #pragma once
 #include <cstddef>     // for size_t
 #include <functional>  // for function
-#include <utility>     // for move
+#include <memory>      // for make_unique, shared_ptr, unique_ptr
 
-#include "cuda_pinned_allocator.h"  // for SamAllocator, HostPinnedMemPool
-#include "device_helpers.cuh"  // for CUDAStreamView, DefaultStream
+#include "cuda_pinned_allocator.h"  // for SamAllocator
+#include "device_helpers.cuh"       // for DefaultStream
 #include "cuda_stream.h"            // for StreamRef
 #include "device_vector.cuh"        // for DeviceUVector, GrowOnlyVirtualMemVec
 #include "io.h"                     // for ResourceHandler, MMAPFile
@@ -49,8 +49,8 @@ class CudaGrowOnlyResource : public ResourceHandler {
       : ResourceHandler{kCudaGrowOnly}, alloc_{MakeNew()} {
     this->Resize(n_bytes);
   }
-  void Resize(std::size_t n_bytes) {
-    this->alloc_->GrowTo(n_bytes);
+  void Resize(std::size_t n_bytes, curt::StreamRef stream = curt::DefaultStream()) {
+    this->alloc_->GrowTo(n_bytes, stream);
     this->n_bytes_ = n_bytes;
   }
   void Clear() {
@@ -76,30 +76,6 @@ class CudaPinnedResource : public ResourceHandler {
   [[nodiscard]] void* Data() override { return storage_.data(); }
   [[nodiscard]] std::size_t Size() const override { return storage_.size(); }
   void Resize(std::size_t n_bytes) { this->storage_.resize(n_bytes); }
-};
-
-/**
- * @brief Resource for fixed-size memory allocated by @ref HostPinnedMemPool.
- *
- * This container shares the pool but owns the memory.
- */
-class HostPinnedMemPoolResource : public ResourceHandler {
-  std::shared_ptr<cuda_impl::HostPinnedMemPool> pool_;
-  std::size_t n_bytes_;
-  curt::StreamRef stream_;
-  void* ptr_;
-
- public:
-  explicit HostPinnedMemPoolResource(std::shared_ptr<cuda_impl::HostPinnedMemPool> pool,
-                                     std::size_t n_bytes, curt::StreamRef stream)
-      : ResourceHandler{kCudaPinnedMemPool},
-        pool_{std::move(pool)},
-        n_bytes_{n_bytes},
-        stream_{stream},
-        ptr_{this->pool_->AllocateAsync(n_bytes, stream)} {}
-  ~HostPinnedMemPoolResource() override { this->pool_->DeallocateAsync(this->ptr_, this->stream_); }
-  [[nodiscard]] std::size_t Size() const override { return this->n_bytes_; }
-  [[nodiscard]] void* Data() override { return this->ptr_; }
 };
 
 class CudaMmapResource : public ResourceHandler {

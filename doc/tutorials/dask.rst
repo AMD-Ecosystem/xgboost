@@ -235,13 +235,13 @@ collection.
 GPU acceleration
 ****************
 
-For most of the use cases with GPUs, the `Dask-CUDA <https://docs.rapids.ai/api/dask-cuda/stable/quickstart.html>`__ project should be used to create the cluster, which automatically configures the correct device ordinal for worker processes. As a result, users should NOT specify the ordinal (good: ``device=cuda``, bad: ``device=cuda:1``). See :ref:`sphx_glr_python_dask-examples_gpu_training.py` and :ref:`sphx_glr_python_dask-examples_sklearn_gpu_training.py` for worked examples.
+For most of the use cases with GPUs, the `Dask-CUDA <https://docs.rapids.ai/api/dask-cuda/stable/quickstart/>`__ project should be used to create the cluster, which automatically configures the correct device ordinal for worker processes. As a result, users should NOT specify the ordinal (good: ``device=cuda``, bad: ``device=cuda:1``). See :ref:`sphx_glr_python_dask-examples_gpu_training.py` and :ref:`sphx_glr_python_dask-examples_sklearn_gpu_training.py` for worked examples.
 
 ***************************
 Working with other clusters
 ***************************
 
-Using Dask's ``LocalCluster`` is convenient for getting started quickly on a local machine. Once you're ready to scale your work, though, there are a number of ways to deploy Dask on a distributed cluster. You can use `Dask-CUDA <https://docs.rapids.ai/api/dask-cuda/stable/quickstart.html>`_, for example, for GPUs and you can use Dask Cloud Provider to `deploy Dask clusters in the cloud <https://docs.dask.org/en/stable/deploying.html#cloud>`_. See the `Dask documentation for a more comprehensive list <https://docs.dask.org/en/stable/deploying.html>`__.
+Using Dask's ``LocalCluster`` is convenient for getting started quickly on a local machine. Once you're ready to scale your work, though, there are a number of ways to deploy Dask on a distributed cluster. You can use `Dask-CUDA <https://docs.rapids.ai/api/dask-cuda/stable/quickstart/>`_, for example, for GPUs and you can use Dask Cloud Provider to `deploy Dask clusters in the cloud <https://docs.dask.org/en/stable/deploying.html#cloud>`_. See the `Dask documentation for a more comprehensive list <https://docs.dask.org/en/stable/deploying.html>`__.
 
 In the example below, a ``KubeCluster`` is used for `deploying Dask on Kubernetes <https://docs.dask.org/en/stable/deploying-kubernetes.html>`_:
 
@@ -634,7 +634,7 @@ Troubleshooting
     pip install nvidia-nccl-cu12 # (or with any compatible CUDA version)
 
   The default conda installation of XGBoost should not encounter this error. If you are
-  using a customized XGBoost, please make sure one of the followings is true:
+  using a customized XGBoost, please make sure one of the following is true:
 
   + XGBoost is NOT compiled with the `USE_DLOPEN_NCCL` flag.
   + The `dmlc_nccl_path` parameter is set to full NCCL path when initializing the collective.
@@ -663,13 +663,14 @@ correct address information:
 
 .. code-block:: python
 
-    import dask
     from distributed import Client
     from xgboost import dask as dxgb
-    # let xgboost know the scheduler address, use the same bracket format as dask.
-    with dask.config.set({"xgboost.scheduler_address": "[fd20:b6f:f759:9800::]"}):
-        with Client("[fd20:b6f:f759:9800::]") as client:
-            reg = dxgb.DaskXGBRegressor(tree_method="hist")
+    from xgboost.collective import Config
+
+    # Configure the tracker host without Dask's bracket notation.
+    coll_cfg = Config(tracker_host_ip="fd20:b6f:f759:9800::")
+    with Client("[fd20:b6f:f759:9800::]") as client:
+        reg = dxgb.DaskXGBRegressor(tree_method="hist", coll_cfg=coll_cfg)
 
 
 When GPU is used, XGBoost employs `NCCL <https://developer.nvidia.com/nccl>`_ as the

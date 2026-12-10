@@ -11,6 +11,8 @@ detailed tutorial and notes.
 
 """
 
+# pylint: disable=missing-function-docstring,redefined-outer-name,unused-variable
+
 import argparse
 from typing import Dict, Tuple
 
@@ -41,16 +43,17 @@ def softmax(x: np.ndarray) -> np.ndarray:
 
 
 def softprob_obj(predt: np.ndarray, data: xgb.DMatrix) -> Tuple[np.ndarray, np.ndarray]:
-    """Loss function. Computing the gradient and upper bound on the
-    Hessian with a diagonal structure for XGBoost (note that this is
-    not the true Hessian).
+    """Loss function. Computing the gradient and a diagonal pseudo-Hessian
+    for XGBoost (note that this is neither the true Hessian nor an upper
+    bound on it; it is the absolute residual |p - y|, which keeps every leaf
+    value bounded).
     Reimplements the `multi:softprob` inside XGBoost.
 
     """
     labels = data.get_label()
     if data.get_weight().size == 0:
         # Use 1 as weight if we don't have custom weight.
-        weights = np.ones((kRows, 1), dtype=float)
+        weights = np.ones(kRows, dtype=float)
     else:
         weights = data.get_weight()
 
@@ -65,18 +68,21 @@ def softprob_obj(predt: np.ndarray, data: xgb.DMatrix) -> Tuple[np.ndarray, np.n
 
     eps = 1e-6
 
-    # compute the gradient and hessian upper bound, slow iterations in Python, only
+    # compute the gradient and pseudo-Hessian, slow iterations in Python, only
     # suitable for demo.  Also the one in native XGBoost core is more robust to
     # numeric overflow as we don't do anything to mitigate the `exp` in
     # `softmax` here.
     for r in range(predt.shape[0]):
-        target = labels[r]
+        target = int(labels[r])
+        weight = float(weights[r])
         p = softmax(predt[r, :])
         for c in range(predt.shape[1]):
-            assert target >= 0 or target <= kClasses
-            g = p[c] - 1.0 if c == target else p[c]
-            g = g * weights[r]
-            h = max((2.0 * p[c] * (1.0 - p[c]) * weights[r]).item(), eps)
+            assert 0 <= target < kClasses
+            pc = float(p[c])
+            g = pc - 1.0 if c == target else pc
+            # Absolute-residual pseudo-Hessian, matching the native objective.
+            h = max(abs(g) * weight, eps)
+            g = g * weight
             grad[r, c] = g
             hess[r, c] = h
 

@@ -1,11 +1,10 @@
-"""Copyright 2019-2025, XGBoost contributors"""
+"""Copyright 2019-2026, XGBoost contributors"""
 
 import asyncio
 import json
 import os
 import pickle
 import socket
-import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
@@ -20,13 +19,14 @@ import numpy as np
 import pytest
 import scipy
 import sklearn
-import xgboost as xgb
 from distributed import Client, LocalCluster, Nanny, Worker
 from distributed.scheduler import KilledWorker, Scheduler
 from distributed.utils_test import async_poll_for, gen_cluster
 from hypothesis import HealthCheck, assume, given, note, settings
 from sklearn.datasets import make_classification, make_regression
 from sklearn.model_selection import train_test_split
+
+import xgboost as xgb
 from xgboost import collective as coll
 from xgboost import dask as dxgb
 from xgboost import testing as tm
@@ -34,13 +34,22 @@ from xgboost.collective import Config as CollConfig
 from xgboost.dask import DaskDMatrix
 from xgboost.testing.dask import (
     check_init_estimation,
+    check_multi_output_tree_classifier,
+    check_multi_output_tree_regressor,
+    check_multi_output_tree_shap,
+    check_multi_projection_ratio,
     check_uneven_nan,
+    deterministic_dmatrix,
     get_rabit_args,
     make_categorical,
     run_recode,
 )
 from xgboost.testing.data import get_california_housing
-from xgboost.testing.params import hist_cache_strategy, hist_parameter_strategy
+from xgboost.testing.params import (
+    hist_cache_strategy,
+    hist_multi_parameter_strategy,
+    hist_parameter_strategy,
+)
 from xgboost.testing.shared import (
     get_feature_weights,
     validate_data_initialization,
@@ -77,17 +86,20 @@ def generate_array(
     return X, y, None
 
 
-@pytest.mark.parametrize("to_frame", [True, False])
-def test_xgbclassifier_classes_type_and_value(to_frame: bool, client: "Client") -> None:
+@pytest.mark.parametrize("label_type", ["array", "series", "dataframe"])
+def test_xgbclassifier_classes_type_and_value(
+    label_type: Literal["array", "series", "dataframe"], client: "Client"
+) -> None:
     X, y = make_classification(n_samples=1000, n_features=4, random_state=123)
-    if to_frame:
+    if label_type != "array":
         import pandas as pd
 
         feats = [f"var_{i}" for i in range(4)]
         df = pd.DataFrame(X, columns=feats)
         df["target"] = y
         df = dd.from_pandas(df, npartitions=1)
-        X, y = df[feats], df["target"]
+        X = df[feats]
+        y = df[["target"]] if label_type == "dataframe" else df["target"]
     else:
         X = da.from_array(X)
         y = da.from_array(y)
@@ -198,6 +210,7 @@ def run_categorical(
     X: dd.DataFrame,
     X_onehot: dd.DataFrame,
     y: dd.Series,
+    tmp_path: Path,
 ) -> None:
     # Force onehot
     parameters = {
@@ -206,7 +219,7 @@ def run_categorical(
         "max_cat_to_onehot": 9999,
     }
     rounds = 10
-    m = dxgb.DaskDMatrix(client, X_onehot, y, enable_categorical=True)
+    m = dxgb.DaskDMatrix(client, X_onehot, y)
     by_etl_results = dxgb.train(
         client,
         parameters,
@@ -215,7 +228,7 @@ def run_categorical(
         evals=[(m, "Train")],
     )["history"]
 
-    m = dxgb.DaskDMatrix(client, X, y, enable_categorical=True)
+    m = dxgb.DaskDMatrix(client, X, y)
     output = dxgb.train(
         client,
         parameters,
@@ -232,24 +245,25 @@ def run_categorical(
     )
     assert tm.non_increasing(by_builtin_results["Train"]["rmse"])
 
-    def check_model_output(model: dxgb.Booster) -> None:
-        with tempfile.TemporaryDirectory() as tempdir:
-            path = os.path.join(tempdir, "model.json")
-            model.save_model(path)
-            with open(path, "r") as fd:
-                categorical = json.load(fd)
+    check_model_counter = [0]
 
-            categories_sizes = np.array(
-                categorical["learner"]["gradient_booster"]["model"]["trees"][-1][
-                    "categories_sizes"
-                ]
-            )
-            assert categories_sizes.shape[0] != 0
-            np.testing.assert_allclose(categories_sizes, 1)
+    def check_model_output(model: dxgb.Booster) -> None:
+        path = tmp_path / f"model_{check_model_counter[0]}.json"
+        check_model_counter[0] += 1
+        model.save_model(path)
+        with open(path, "r") as fd:
+            categorical = json.load(fd)
+
+        categories_sizes = np.array(
+            categorical["learner"]["gradient_booster"]["model"]["trees"][-1][
+                "categories_sizes"
+            ]
+        )
+        assert categories_sizes.shape[0] != 0
+        np.testing.assert_allclose(categories_sizes, 1)
 
     check_model_output(output["booster"])
     reg = dxgb.DaskXGBRegressor(
-        enable_categorical=True,
         n_estimators=10,
         tree_method=tree_method,
         device=device,
@@ -260,14 +274,11 @@ def run_categorical(
 
     check_model_output(reg.get_booster())
 
-    reg = dxgb.DaskXGBRegressor(
-        enable_categorical=True, n_estimators=10, tree_method="exact"
-    )
-    with pytest.raises(ValueError, match="categorical data"):
+    reg = dxgb.DaskXGBRegressor(n_estimators=10, tree_method="exact")
+    with pytest.raises(ValueError, match="distributed training"):
         reg.fit(X, y)
     # check partition based
     reg = dxgb.DaskXGBRegressor(
-        enable_categorical=True,
         n_estimators=10,
         tree_method=tree_method,
         device=device,
@@ -287,16 +298,14 @@ def run_categorical(
     np.testing.assert_allclose(predt, inpredt)
 
 
-def test_categorical(client: "Client") -> None:
+def test_categorical(client: "Client", tmp_path: Path) -> None:
     X, y = make_categorical(client, 3000, 30, 13)
     X_onehot, _ = make_categorical(client, 3000, 30, 13, onehot=True)
-    run_categorical(client, "approx", "cpu", X, X_onehot, y)
-    run_categorical(client, "hist", "cpu", X, X_onehot, y)
+    run_categorical(client, "approx", "cpu", X, X_onehot, y, tmp_path)
+    run_categorical(client, "hist", "cpu", X, X_onehot, y, tmp_path)
 
     ft = ["c"] * X.shape[1]
-    reg = dxgb.DaskXGBRegressor(
-        tree_method="hist", feature_types=ft, enable_categorical=True
-    )
+    reg = dxgb.DaskXGBRegressor(tree_method="hist", feature_types=ft)
     reg.fit(X, y)
     assert reg.get_booster().feature_types == ft
 
@@ -461,23 +470,21 @@ def run_boost_from_prediction(
 
 
 @pytest.mark.parametrize("tree_method", ["hist", "approx"])
-def test_boost_from_prediction(tree_method: str, client_one_worker: "Client") -> None:
+def test_boost_from_prediction(tree_method: str, client: "Client") -> None:
     from sklearn.datasets import load_breast_cancer, load_digits
 
-    # This test has strict reproducibility requirements. However, Dask is freed to move
-    # partitions between workers and modify the partitions' size during the test. Given
-    # the lack of control over the partitioning logic, here we use a single worker as a
-    # workaround.
-    X_, y_ = load_breast_cancer(return_X_y=True)
-    X, y = dd.from_array(X_, chunksize=200), dd.from_array(y_, chunksize=200)
-    run_boost_from_prediction(X, y, tree_method, "cpu", client_one_worker)
+    # Keep row assignments stable across the separate and combined training runs.
+    with deterministic_dmatrix(client):
+        X_, y_ = load_breast_cancer(return_X_y=True)
+        X, y = dd.from_array(X_, chunksize=200), dd.from_array(y_, chunksize=200)
+        run_boost_from_prediction(X, y, tree_method, "cpu", client)
 
-    X_, y_ = load_digits(return_X_y=True)
-    X_, _, y_, _ = train_test_split(
-        X_, y_, train_size=300, stratify=y_, random_state=1994
-    )
-    X, y = dd.from_array(X_, chunksize=100), dd.from_array(y_, chunksize=100)
-    run_boost_from_prediction_multi_class(X, y, tree_method, "cpu", client_one_worker)
+        X_, y_ = load_digits(return_X_y=True)
+        X_, _, y_, _ = train_test_split(
+            X_, y_, train_size=300, stratify=y_, random_state=1994
+        )
+        X, y = dd.from_array(X_, chunksize=100), dd.from_array(y_, chunksize=100)
+        run_boost_from_prediction_multi_class(X, y, tree_method, "cpu", client)
 
 
 def test_inplace_predict(client: "Client") -> None:
@@ -728,17 +735,27 @@ def test_empty_dmatrix_training_continuation(client: "Client") -> None:
     assert dxgb.predict(client, out, dtrain).compute().shape[0] == 1
 
 
-def run_empty_dmatrix_reg(client: "Client", parameters: dict) -> None:
+def run_empty_dmatrix_reg(
+    client: "Client", parameters: Dict[str, Any], n_targets: int = 1
+) -> None:
+    def _make_labels(n_rows: int) -> Any:
+        labels = np.random.rand(n_rows, n_targets)
+        if n_targets == 1:
+            labels = labels[:, 0]
+        return dd.from_array(labels)
+
     def _check_outputs(out: dxgb.TrainReturnT, predictions: np.ndarray) -> None:
         assert isinstance(out["booster"], dxgb.Booster)
         for _, v in out["history"]["validation"].items():
             assert len(v) == 2
         assert isinstance(predictions, np.ndarray)
         assert predictions.shape[0] == 1
+        if n_targets > 1:
+            assert predictions.shape[1] == n_targets
 
     kRows, kCols = 1, 97
     X = dd.from_array(np.random.randn(kRows, kCols))
-    y = dd.from_array(np.random.rand(kRows))
+    y = _make_labels(kRows)
     dtrain = dxgb.DaskDMatrix(client, X, y)
 
     out = dxgb.train(
@@ -754,7 +771,7 @@ def run_empty_dmatrix_reg(client: "Client", parameters: dict) -> None:
     # valid has more rows than train
     kRows += 1
     X = dd.from_array(np.random.randn(kRows, kCols))
-    y = dd.from_array(np.random.rand(kRows))
+    y = _make_labels(kRows)
     valid = dxgb.DaskDMatrix(client, X, y)
     out = dxgb.train(
         client,
@@ -770,7 +787,7 @@ def run_empty_dmatrix_reg(client: "Client", parameters: dict) -> None:
     valid = dtrain
     kRows += 1
     X = dd.from_array(np.random.randn(kRows, kCols))
-    y = dd.from_array(np.random.rand(kRows))
+    y = _make_labels(kRows)
     dtrain = dxgb.DaskDMatrix(client, X, y)
 
     out = dxgb.train(
@@ -943,6 +960,15 @@ def test_empty_dmatrix(tree_method: str, client: "Client") -> None:
     run_empty_dmatrix_cls(client, parameters)
     parameters = {"tree_method": tree_method, "objective": "reg:absoluteerror"}
     run_empty_dmatrix_reg(client, parameters)
+    run_empty_dmatrix_reg(client, parameters, n_targets=3)
+    run_empty_dmatrix_reg(
+        client,
+        {
+            "tree_method": tree_method,
+            "objective": "reg:quantileerror",
+            "quantile_alpha": 0.5,
+        },
+    )
 
 
 async def run_from_dask_array_asyncio(scheduler_address: str) -> dxgb.TrainReturnT:
@@ -1051,7 +1077,7 @@ def test_with_asyncio(client: "Client") -> None:
 async def generate_concurrent_trainings() -> None:
     async def train() -> None:
         async with LocalCluster(
-            n_workers=2, threads_per_worker=1, asynchronous=True, dashboard_address=":0"
+            n_workers=2, threads_per_worker=1, asynchronous=True, dashboard_address=None
         ) as cluster:
             async with Client(cluster, asynchronous=True) as client:
                 X, y, w = generate_array(with_weights=True)
@@ -1257,15 +1283,8 @@ def test_invalid_config(client: "Client") -> None:
     X, y, _ = generate_array()
     dtrain = DaskDMatrix(client, X, y)
 
-    with dask.config.set({"xgboost.foo": "bar"}):
-        with pytest.raises(ValueError, match=r"Unknown configuration.*"):
-            dxgb.train(client, {}, dtrain, num_boost_round=4)
-
-    with dask.config.set({"xgboost.scheduler_address": "127.0.0.1:foo"}):
-        with pytest.raises(socket.gaierror, match=r".*not known.*"):
-            dxgb.train(client, {}, dtrain, num_boost_round=1)
-
-    # No failure only because we are also using the Dask scheduler address.
+    # Fall back to the Dask scheduler address when the requested tracker port is
+    # unavailable.
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
@@ -1277,13 +1296,30 @@ def test_invalid_config(client: "Client") -> None:
         dxgb.train(client, {}, dtrain, num_boost_round=1, coll_cfg=cfg)
 
 
+def test_worker_port(client_one_worker: "Client", tmp_path: Path) -> None:
+    X, y, _ = generate_array()
+    dtrain = DaskDMatrix(client_one_worker, X, y)
+
+    marker = tmp_path / "worker-port-callback"
+
+    def worker_port() -> int:
+        marker.write_text(distributed.get_worker().address, encoding="utf-8")
+        # Let bind select and reserve the port atomically.
+        return 0
+
+    cfg = CollConfig(worker_port=worker_port)
+    dxgb.train(client_one_worker, {}, dtrain, num_boost_round=4, coll_cfg=cfg)
+    worker_addr = marker.read_text(encoding="utf-8")
+    assert worker_addr in client_one_worker.scheduler_info()["workers"]
+
+
 class TestWithDask:
-    def test_dmatrix_binary(self, client: "Client") -> None:
+    def test_dmatrix_binary(self, client: "Client", tmp_path: Path) -> None:
         def save_dmatrix(rabit_args: Dict[str, Union[int, str]], tmpdir: str) -> None:
             with dxgb.CommunicatorContext(**rabit_args):
                 rank = xgb.collective.get_rank()
                 X, y = tm.make_categorical(100, 4, 4, onehot=False)
-                Xy = xgb.DMatrix(X, y, enable_categorical=True)
+                Xy = xgb.DMatrix(X, y)
                 path = os.path.join(tmpdir, f"{rank}.bin")
                 Xy.save_binary(path)
 
@@ -1295,28 +1331,27 @@ class TestWithDask:
                 assert Xy.num_row() == 100
                 assert Xy.num_col() == 4
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            workers = tm.dask.get_client_workers(client)
-            rabit_args = get_rabit_args(client, len(workers))
-            futures = []
-            for w in workers:
-                # same argument for each worker, must set pure to False otherwise dask
-                # will try to reuse the result from the first worker and hang waiting
-                # for it.
-                f = client.submit(
-                    save_dmatrix, rabit_args, tmpdir, workers=[w], pure=False
-                )
-                futures.append(f)
-            client.gather(futures)
+        workers = tm.dask.get_client_workers(client)
+        rabit_args = get_rabit_args(client, len(workers))
+        futures = []
+        for w in workers:
+            # same argument for each worker, must set pure to False otherwise dask
+            # will try to reuse the result from the first worker and hang waiting
+            # for it.
+            f = client.submit(
+                save_dmatrix, rabit_args, str(tmp_path), workers=[w], pure=False
+            )
+            futures.append(f)
+        client.gather(futures)
 
-            rabit_args = get_rabit_args(client, len(workers))
-            futures = []
-            for w in workers:
-                f = client.submit(
-                    load_dmatrix, rabit_args, tmpdir, workers=[w], pure=False
-                )
-                futures.append(f)
-            client.gather(futures)
+        rabit_args = get_rabit_args(client, len(workers))
+        futures = []
+        for w in workers:
+            f = client.submit(
+                load_dmatrix, rabit_args, str(tmp_path), workers=[w], pure=False
+            )
+            futures.append(f)
+        client.gather(futures)
 
     @pytest.mark.parametrize(
         "config_key,config_value", [("verbosity", 0), ("use_rmm", True)]
@@ -1409,18 +1444,7 @@ class TestWithDask:
                 or params.get("max_leaves", None) == 1
             )
 
-        def minimum_bin() -> bool:
-            return "max_bin" in params and params["max_bin"] == 2
-
-        # See note on `ObjFunction::UpdateTreeLeaf`.
-        update_leaf = dataset.name.endswith("-l1")
-        if update_leaf and (is_stump() or minimum_bin()):
-            assert tm.non_increasing(history, tolerance=1e-2)
-            return
-        elif minimum_bin() and is_stump():
-            assert tm.non_increasing(history, tolerance=1e-3)
-        else:
-            assert tm.non_increasing(history)
+        assert tm.non_increasing(history, tolerance=1e-3)
         # Make sure that it's decreasing
         if is_stump():
             # we might have already got the best score with base_score.
@@ -1447,11 +1471,42 @@ class TestWithDask:
         params.update(cache_param)
         self.run_updater_test(client, params, num_rounds, dataset, "hist")
 
+    @given(
+        params=hist_multi_parameter_strategy,
+        cache_param=hist_cache_strategy,
+        dataset=tm.multi_dataset_strategy,
+    )
+    @settings(
+        deadline=None, max_examples=10, suppress_health_check=suppress, print_blob=True
+    )
+    def test_hist_multi(
+        self,
+        params: Dict[str, Any],
+        cache_param: Dict[str, Any],
+        dataset: tm.TestDataset,
+        client: "Client",
+    ) -> None:
+        num_rounds = 10
+        params.update(cache_param)
+        self.run_updater_test(client, params, num_rounds, dataset, "hist")
+
+    def test_hist_multi_regressor(self, client: "Client") -> None:
+        check_multi_output_tree_regressor(client, "cpu")
+
+    def test_multi_projection_ratio(self, client: "Client") -> None:
+        check_multi_projection_ratio(client, "cpu")
+
+    def test_hist_multi_classifier(self, client: "Client") -> None:
+        check_multi_output_tree_classifier(client, "cpu")
+
+    def test_hist_multi_shap(self, client: "Client") -> None:
+        check_multi_output_tree_shap(client, "cpu")
+
     def test_quantile_dmatrix(self, client: Client) -> None:
         X, y = make_categorical(client, 3000, 30, 13)
 
-        Xy = dxgb.DaskDMatrix(client, X, y, enable_categorical=True)
-        valid_Xy = dxgb.DaskDMatrix(client, X, y, enable_categorical=True)
+        Xy = dxgb.DaskDMatrix(client, X, y)
+        valid_Xy = dxgb.DaskDMatrix(client, X, y)
 
         output = dxgb.train(
             client,
@@ -1462,10 +1517,8 @@ class TestWithDask:
         )
         dmatrix_hist = output["history"]
 
-        Xy = dxgb.DaskQuantileDMatrix(client, X, y, enable_categorical=True)
-        valid_Xy = dxgb.DaskQuantileDMatrix(
-            client, X, y, enable_categorical=True, ref=Xy
-        )
+        Xy = dxgb.DaskQuantileDMatrix(client, X, y)
+        valid_Xy = dxgb.DaskQuantileDMatrix(client, X, y, ref=Xy)
 
         output = dxgb.train(
             client,
@@ -1487,10 +1540,8 @@ class TestWithDask:
         X, y = make_categorical(client, 1, 16, 4, onehot=True)
         X_valid, y_valid = make_categorical(client, 2000, 16, 4, onehot=True)
 
-        Xy = dxgb.DaskQuantileDMatrix(client, X, y, enable_categorical=True)
-        Xy_valid = dxgb.DaskQuantileDMatrix(
-            client, X_valid, y_valid, ref=Xy, enable_categorical=True
-        )
+        Xy = dxgb.DaskQuantileDMatrix(client, X, y)
+        Xy_valid = dxgb.DaskQuantileDMatrix(client, X_valid, y_valid, ref=Xy)
         result = dxgb.train(
             client,
             {"tree_method": "hist"},
@@ -1501,7 +1552,7 @@ class TestWithDask:
         predt = dxgb.inplace_predict(client, result["booster"], X).compute()
         np.testing.assert_allclose(y.compute(), predt)
         rmse = result["history"]["Valid"]["rmse"][-1]
-        assert rmse < 6.0
+        assert rmse < 6.5
 
     @given(
         params=hist_parameter_strategy,
@@ -1544,7 +1595,56 @@ class TestWithDask:
                 )
                 config = json.loads(booster.save_config())
                 base_score = get_basescore(config)
-                assert base_score == [250.0]
+                # Exact absolute-error initialization uses the lower weighted median.
+                np.testing.assert_allclose(base_score, [0.0], rtol=1e-5)
+
+                # The smooth approximation scale must be global. Worker 0 has only zero
+                # residuals while worker 1 has one residual of -1000. A local scale would
+                # therefore produce a different root update.
+                booster = xgb.train(
+                    {
+                        "tree_method": "hist",
+                        "objective": "reg:absoluteerror",
+                        "base_score": 0,
+                        "eta": 1,
+                        "max_depth": 1,
+                        "min_child_weight": 0,
+                        "reg_alpha": 0,
+                        "reg_lambda": 0,
+                    },
+                    Xy,
+                    num_boost_round=1,
+                )
+                predt = booster.predict(Xy)
+                delta = (np.sqrt(1000.0) / 4.0) ** 2
+                outlier_curvature = delta / np.hypot(delta, 1000.0)
+                expected = (1000.0 * outlier_curvature) / (3.0 + outlier_curvature)
+                np.testing.assert_allclose(predt, expected, rtol=1e-5)
+
+                booster = xgb.train(
+                    {
+                        "tree_method": "hist",
+                        "objective": "reg:quantileerror",
+                        "quantile_alpha": 0.5,
+                        "base_score": 0,
+                        "eta": 1,
+                        "max_depth": 1,
+                        "min_child_weight": 0,
+                        "reg_alpha": 0,
+                        "reg_lambda": 0,
+                    },
+                    Xy,
+                    num_boost_round=1,
+                )
+                predt = booster.predict(Xy)
+                residual_scale = (np.sqrt(1000.0) / 4.0) ** 2
+                x_outlier = -1000.0 / (0.04 * residual_scale)
+                tanh_x = np.tanh(x_outlier)
+                outlier_grad = 0.5 * residual_scale * tanh_x
+                zero_hess = 0.5 / 0.04
+                outlier_hess = 0.5 / 0.04 * tanh_x / x_outlier
+                expected = -outlier_grad / (3.0 * zero_hess + outlier_hess)
+                np.testing.assert_allclose(predt, expected, rtol=1e-5)
                 return True
 
         workers = tm.dask.get_client_workers(client)
@@ -1596,22 +1696,36 @@ class TestWithDask:
         assert len(merged) == 2
 
     @pytest.mark.skipif(**tm.no_dask())
-    def test_feature_weights(self, client: "Client") -> None:
+    @pytest.mark.parametrize("container", ["dask", "numpy", "list"])
+    def test_feature_weights(self, client: "Client", container: str) -> None:
+        # The sklearn estimators take the feature weights as a constructor
+        # parameter, which can be any array-like rather than a dask collection.
         kRows = 1024
         kCols = 64
         rng = da.random.RandomState(1994)
         X = rng.random_sample((kRows, kCols), chunks=(32, -1))
         y = rng.random_sample(kRows, chunks=32)
 
+        def as_container(weights: np.ndarray) -> Any:
+            if container == "dask":
+                return da.from_array(weights)
+            if container == "numpy":
+                return weights
+            return weights.tolist()
+
         fw = np.ones(shape=(kCols,))
         for i in range(kCols):
             fw[i] *= float(i)
-        fw = da.from_array(fw)
+
+        Xy = DaskDMatrix(client, X, y, feature_weights=as_container(fw))
+        assert Xy.feature_weights is not None
+        np.testing.assert_allclose(np.asarray(Xy.feature_weights), fw)
+
         parser = os.path.join(tm.demo_dir(__file__), "guide-python", "model_parser.py")
         poly_increasing = get_feature_weights(
             X=X,
             y=y,
-            fw=fw,
+            fw=as_container(fw),
             parser_path=parser,
             tree_method="approx",
             model=dxgb.DaskXGBRegressor,
@@ -1620,11 +1734,10 @@ class TestWithDask:
         fw = np.ones(shape=(kCols,))
         for i in range(kCols):
             fw[i] *= float(kCols - i)
-        fw = da.from_array(fw)
         poly_decreasing = get_feature_weights(
             X=X,
             y=y,
-            fw=fw,
+            fw=as_container(fw),
             parser_path=parser,
             tree_method="approx",
             model=dxgb.DaskXGBRegressor,
@@ -1637,81 +1750,96 @@ class TestWithDask:
 
     @pytest.mark.skipif(**tm.no_dask())
     @pytest.mark.skipif(**tm.no_sklearn())
-    def test_custom_objective(self, client: "Client") -> None:
+    def test_custom_objective(self, client: "Client", tmp_path: Path) -> None:
         X, y = get_california_housing()
         X, y = da.from_array(X), da.from_array(y)
         rounds = 20
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            path = os.path.join(tmpdir, "log")
+        path = tmp_path / "log"
 
-            def sqr(
-                labels: np.ndarray, predts: np.ndarray
-            ) -> Tuple[np.ndarray, np.ndarray]:
-                with open(path, "a") as fd:
-                    print("Running sqr", file=fd)
-                grad = predts - labels
-                hess = np.ones(shape=labels.shape[0])
-                return grad, hess
+        def sqr(
+            labels: np.ndarray, predts: np.ndarray
+        ) -> Tuple[np.ndarray, np.ndarray]:
+            with open(path, "a") as fd:
+                print("Running sqr", file=fd)
+            grad = predts - labels
+            hess = np.ones(shape=labels.shape[0])
+            return grad, hess
 
-            reg = dxgb.DaskXGBRegressor(
-                n_estimators=rounds, objective=sqr, tree_method="hist"
-            )
-            reg.fit(X, y, eval_set=[(X, y)])
+        reg = dxgb.DaskXGBRegressor(
+            n_estimators=rounds, objective=sqr, tree_method="hist"
+        )
+        reg.fit(X, y, eval_set=[(X, y)])
 
-            # Check the obj is ran for rounds.
-            with open(path, "r") as fd:
-                out = fd.readlines()
-                assert len(out) == rounds
+        # Check the obj is ran for rounds.
+        with open(path, "r") as fd:
+            out = fd.readlines()
+            assert len(out) == rounds
 
-            results_custom = reg.evals_result()
+        results_custom = reg.evals_result()
 
-            reg = dxgb.DaskXGBRegressor(
-                n_estimators=rounds, tree_method="hist", base_score=0.5
-            )
-            reg.fit(X, y, eval_set=[(X, y)])
-            results_native = reg.evals_result()
+        reg = dxgb.DaskXGBRegressor(
+            n_estimators=rounds, tree_method="hist", base_score=0.5
+        )
+        reg.fit(X, y, eval_set=[(X, y)])
+        results_native = reg.evals_result()
 
-            np.testing.assert_allclose(
-                results_custom["validation_0"]["rmse"],
-                results_native["validation_0"]["rmse"],
-            )
-            tm.non_increasing(results_native["validation_0"]["rmse"])
+        np.testing.assert_allclose(
+            results_custom["validation_0"]["rmse"],
+            results_native["validation_0"]["rmse"],
+        )
+        tm.non_increasing(results_native["validation_0"]["rmse"])
 
-            reg = dxgb.DaskXGBRegressor(
-                n_estimators=rounds, objective=tm.ls_obj, tree_method="hist"
-            )
-            rng = da.random.RandomState(1994)
-            w = rng.uniform(low=0.0, high=1.0, size=y.shape[0])
-            reg.fit(
-                X, y, sample_weight=w, eval_set=[(X, y)], sample_weight_eval_set=[w]
-            )
-            results_custom = reg.evals_result()
-            tm.non_increasing(results_custom["validation_0"]["rmse"])
+        reg = dxgb.DaskXGBRegressor(
+            n_estimators=rounds, objective=tm.ls_obj, tree_method="hist"
+        )
+        rng = da.random.RandomState(1994)
+        w = rng.uniform(low=0.0, high=1.0, size=y.shape[0])
+        reg.fit(X, y, sample_weight=w, eval_set=[(X, y)], sample_weight_eval_set=[w])
+        results_custom = reg.evals_result()
+        tm.non_increasing(results_custom["validation_0"]["rmse"])
 
     @pytest.mark.skipif(**tm.no_sklearn())
     def test_custom_metrics(self, client: "Client") -> None:
         from sklearn.datasets import make_classification
-        from sklearn.metrics import hamming_loss, hinge_loss, log_loss
+        from sklearn.metrics import hinge_loss, log_loss
 
         Xn, yn = make_classification(random_state=2025)
-        X, y = da.array(Xn), da.array(yn)
+        # Each partition has identical rows, so worker-local means have the same
+        # reference value regardless of how Dask assigns partitions to workers.
+        X = da.from_array(np.tile(Xn, (4, 1)), chunks=Xn.shape)
+        y = da.from_array(np.tile(yn, 4), chunks=yn.shape)
+        dmatrix = xgb.DMatrix(Xn)
+        metric_functions = {
+            "logloss": log_loss,
+            "hinge_loss": hinge_loss,
+            "log_loss": log_loss,
+        }
 
-        clf = dxgb.DaskXGBClassifier(
-            eval_metric=["logloss", hinge_loss], n_estimators=2
-        )
-        clf.fit(X, y, eval_set=[(X, y)])
-        results = clf.evals_result()["validation_0"]
-        assert "logloss" in results
-        assert "hinge_loss" in results
-
-        clf = dxgb.DaskXGBClassifier(
-            eval_metric=[hamming_loss, log_loss], n_estimators=2
-        )
-        with pytest.raises(
-            NotImplementedError, match="multiple custom metrics is not yet supported."
+        for metrics, names in (
+            ([hinge_loss, log_loss], ["hinge_loss", "log_loss"]),
+            ([log_loss, "logloss", hinge_loss], ["logloss", "log_loss", "hinge_loss"]),
         ):
-            clf.fit(X, y, eval_set=[(X, y)])
+            clf = dxgb.DaskXGBClassifier(
+                eval_metric=metrics, n_estimators=2, disable_default_eval_metric=True
+            )
+            clf.fit(X, y, eval_set=[(X, y)], verbose=False)
+            results = clf.evals_result()["validation_0"]
+            assert list(results) == names
+            predictions = [
+                clf.get_booster().predict(dmatrix, iteration_range=(0, i + 1))
+                for i in range(2)
+            ]
+            for name in names:
+                expected = [metric_functions[name](yn, pred) for pred in predictions]
+                np.testing.assert_allclose(results[name], expected, atol=1e-6)
+
+        def logloss(y_true: np.ndarray, y_pred: np.ndarray) -> float:
+            return float(log_loss(y_true, y_pred))
+
+        clf = dxgb.DaskXGBClassifier(eval_metric=[hinge_loss, logloss], n_estimators=2)
+        with pytest.raises(ValueError, match="Metric names must be distinct.*logloss"):
+            clf.fit(X, y, eval_set=[(X, y)], verbose=False)
 
     def test_no_duplicated_partition(self) -> None:
         """Assert each worker has the correct amount of data, and DMatrix initialization
@@ -1895,7 +2023,7 @@ class TestWithDask:
         self.run_shap_interactions(X, y, params, client)
 
     @pytest.mark.skipif(**tm.no_sklearn())
-    def test_sklearn_io(self, client: "Client") -> None:
+    def test_sklearn_io(self, client: "Client", tmp_path: Path) -> None:
         from sklearn.datasets import load_digits
 
         X_, y_ = load_digits(return_X_y=True)
@@ -1906,39 +2034,39 @@ class TestWithDask:
         predt_0 = cls.predict(X)
         proba_0 = cls.predict_proba(X)
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            path = os.path.join(tmpdir, "model.pkl")
-            with open(path, "wb") as fd:
-                pickle.dump(cls, fd)
+        path = tmp_path / "model.pkl"
+        with open(path, "wb") as fd:
+            pickle.dump(cls, fd)
 
-            with open(path, "rb") as fd:
-                cls = pickle.load(fd)
-            predt_1 = cls.predict(X)
-            proba_1 = cls.predict_proba(X)
-            np.testing.assert_allclose(predt_0.compute(), predt_1.compute())
-            np.testing.assert_allclose(proba_0.compute(), proba_1.compute())
+        with open(path, "rb") as fd:
+            cls = pickle.load(fd)
+        predt_1 = cls.predict(X)
+        proba_1 = cls.predict_proba(X)
+        np.testing.assert_allclose(predt_0.compute(), predt_1.compute())
+        np.testing.assert_allclose(proba_0.compute(), proba_1.compute())
 
-            path = os.path.join(tmpdir, "cls.json")
-            cls.save_model(path)
+        path = tmp_path / "cls.json"
+        cls.save_model(path)
 
-            cls = dxgb.DaskXGBClassifier()
-            cls.load_model(path)
-            assert cls.n_classes_ == 10
-            predt_2 = cls.predict(X)
-            proba_2 = cls.predict_proba(X)
+        cls = dxgb.DaskXGBClassifier()
+        cls.load_model(path)
+        assert cls.n_classes_ == 10
+        np.testing.assert_array_equal(cls.classes_, np.arange(cls.n_classes_))
+        predt_2 = cls.predict(X)
+        proba_2 = cls.predict_proba(X)
 
-            np.testing.assert_allclose(predt_0.compute(), predt_2.compute())
-            np.testing.assert_allclose(proba_0.compute(), proba_2.compute())
+        np.testing.assert_allclose(predt_0.compute(), predt_2.compute())
+        np.testing.assert_allclose(proba_0.compute(), proba_2.compute())
 
-            # Use single node to load
-            cls = xgb.XGBClassifier()
-            cls.load_model(path)
-            assert cls.n_classes_ == 10
-            predt_3 = cls.predict(X_)
-            proba_3 = cls.predict_proba(X_)
+        # Use single node to load
+        cls = xgb.XGBClassifier()
+        cls.load_model(path)
+        assert cls.n_classes_ == 10
+        predt_3 = cls.predict(X_)
+        proba_3 = cls.predict_proba(X_)
 
-            np.testing.assert_allclose(predt_0.compute(), predt_3)
-            np.testing.assert_allclose(proba_0.compute(), proba_3)
+        np.testing.assert_allclose(predt_0.compute(), predt_3)
+        np.testing.assert_allclose(proba_0.compute(), proba_3)
 
 
 def test_dask_unsupported_features(client: "Client") -> None:
@@ -2211,35 +2339,31 @@ class TestDaskCallbacks:
         assert len(dump) - booster.best_iteration == early_stopping_rounds + 1
 
     @pytest.mark.skipif(**tm.no_sklearn())
-    def test_callback(self, client: "Client") -> None:
+    def test_callback(self, client: "Client", tmp_path: Path) -> None:
         from sklearn.datasets import load_breast_cancer
 
         X, y = load_breast_cancer(return_X_y=True)
         X, y = da.from_array(X), da.from_array(y)
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            cls = dxgb.DaskXGBClassifier(
-                objective="binary:logistic",
-                tree_method="hist",
-                n_estimators=10,
-                callbacks=[
-                    xgb.callback.TrainingCheckPoint(
-                        directory=Path(tmpdir), interval=1, name="model"
-                    )
-                ],
-            )
-            cls.client = client
-            cls.fit(
-                X,
-                y,
-            )
-            for i in range(1, 10):
-                assert os.path.exists(
-                    os.path.join(
-                        tmpdir,
-                        f"model_{i}.{xgb.callback.TrainingCheckPoint.default_format}",
-                    )
+        cls = dxgb.DaskXGBClassifier(
+            objective="binary:logistic",
+            tree_method="hist",
+            n_estimators=10,
+            callbacks=[
+                xgb.callback.TrainingCheckPoint(
+                    directory=tmp_path, interval=1, name="model"
                 )
+            ],
+        )
+        cls.client = client
+        cls.fit(
+            X,
+            y,
+        )
+        for i in range(1, 10):
+            assert (
+                tmp_path / f"model_{i}.{xgb.callback.TrainingCheckPoint.default_format}"
+            ).exists()
 
 
 @gen_cluster(

@@ -27,12 +27,11 @@ from .callback import (
     EvaluationMonitor,
     TrainingCallback,
 )
-from .compat import SKLEARN_INSTALLED, XGBStratifiedKFold
 from .core import (
     Booster,
+    CustomObj,
     DMatrix,
     Metric,
-    PlainObj,
     XGBoostError,
     _deprecate_positional_args,
     _RefMixIn,
@@ -40,6 +39,7 @@ from .core import (
 
 if TYPE_CHECKING:
     from pandas import DataFrame as PdDataFrame
+    from sklearn.model_selection import StratifiedKFold
 
 _CVFolds = Sequence["CVPack"]
 
@@ -56,7 +56,7 @@ def train(
     num_boost_round: int = 10,
     *,
     evals: Optional[Sequence[Tuple[DMatrix, str]]] = None,
-    obj: Optional[PlainObj] = None,
+    obj: Optional[CustomObj] = None,
     maximize: Optional[bool] = None,
     early_stopping_rounds: Optional[int] = None,
     evals_result: Optional[TrainingCallback.EvalsLog] = None,
@@ -158,7 +158,10 @@ def train(
         Custom metric function.  See :doc:`Custom Metric </tutorials/custom_metric_obj>`
         for details. The metric receives transformed prediction (after applying the
         reverse link function) when using a builtin objective, and raw output when using
-        a custom objective.
+        a custom objective. Custom metric names must be distinct from each other and
+        from native metric names, including the default metric. Name collisions raise
+        :py:class:`ValueError` during evaluation. Use ``disable_default_eval_metric``
+        to disable the default metric when replacing it with a custom metric.
 
     Returns
     -------
@@ -227,7 +230,7 @@ class CVPack:
 
         return _inner
 
-    def update(self, iteration: int, fobj: Optional[PlainObj]) -> None:
+    def update(self, iteration: int, fobj: Optional[CustomObj]) -> None:
         """ "Update the boosters for one iteration"""
         self.bst.update(self.dtrain, iteration, fobj)
 
@@ -240,7 +243,7 @@ class _PackedBooster:
     def __init__(self, cvfolds: _CVFolds) -> None:
         self.cvfolds = cvfolds
 
-    def update(self, iteration: int, obj: Optional[PlainObj]) -> None:
+    def update(self, iteration: int, obj: Optional[CustomObj]) -> None:
         """Iterate through folds for update"""
         for fold in self.cvfolds:
             fold.update(iteration, obj)
@@ -281,7 +284,7 @@ class _PackedBooster:
 
     @best_iteration.setter
     def best_iteration(self, iteration: int) -> None:
-        """Get best_iteration"""
+        """Set best_iteration"""
         self.set_attr(best_iteration=iteration)
 
     @property
@@ -320,6 +323,11 @@ def mkgroupfold(
     # we have groups for pairwise ranking... get a list of the group indexes
     group_boundaries = dall.get_uint_info("group_ptr")
     group_sizes = np.diff(group_boundaries)
+    # Ranking weights are defined per query group. Slicing selects rows, so the
+    # weights are assigned to each fold below, along with its groups.
+    group_weights = dall.get_weight()
+    if group_weights.size != group_sizes.size:
+        group_weights = None
 
     if shuffle is True:
         idx = np.random.permutation(len(group_sizes))
@@ -348,6 +356,9 @@ def mkgroupfold(
         dtrain.set_group(group_sizes[in_group_idset[k]])
         dtest = dall.slice(out_idset[k], allow_groups=True)
         dtest.set_group(group_sizes[out_group_idset[k]])
+        if group_weights is not None:
+            dtrain.set_weight(group_weights[in_group_idset[k]])
+            dtest.set_weight(group_weights[out_group_idset[k]])
         # run preprocessing on the data set if needed
         if fpreproc is not None:
             dtrain, dtest, tparam = fpreproc(dtrain, dtest, param.copy())
@@ -367,7 +378,7 @@ def mknfold(
     evals: Sequence[str] = (),
     fpreproc: Optional[FPreProcCallable] = None,
     stratified: Optional[bool] = False,
-    folds: Optional[XGBStratifiedKFold] = None,
+    folds: Optional["StratifiedKFold"] = None,
     shuffle: bool = True,
 ) -> List[CVPack]:
     """
@@ -409,8 +420,17 @@ def mknfold(
             out_idset = [x[1] for x in splits]
         nfold = len(out_idset)
     else:
-        # Do standard stratefied shuffle k-fold split
-        sfk = XGBStratifiedKFold(n_splits=nfold, shuffle=True, random_state=seed)
+        # Do standard stratified k-fold split
+        try:
+            from sklearn.model_selection import StratifiedKFold
+        except ImportError as e:
+            raise XGBoostError(
+                "sklearn needs to be installed in order to use stratified cv"
+            ) from e
+
+        sfk = StratifiedKFold(
+            n_splits=nfold, shuffle=shuffle, random_state=seed if shuffle else None
+        )
         splits = list(sfk.split(X=dall.get_label(), y=dall.get_label()))
         in_idset = [x[0] for x in splits]
         out_idset = [x[1] for x in splits]
@@ -439,9 +459,9 @@ def cv(
     *,
     nfold: int = 3,
     stratified: bool = False,
-    folds: XGBStratifiedKFold = None,
+    folds: Optional["StratifiedKFold"] = None,
     metrics: Sequence[str] = (),
-    obj: Optional[PlainObj] = None,
+    obj: Optional[CustomObj] = None,
     maximize: Optional[bool] = None,
     early_stopping_rounds: Optional[int] = None,
     fpreproc: Optional[FPreProcCallable] = None,
@@ -452,7 +472,7 @@ def cv(
     callbacks: Optional[Sequence[TrainingCallback]] = None,
     shuffle: bool = True,
     custom_metric: Optional[Metric] = None,
-) -> Union[Dict[str, float], "PdDataFrame"]:
+) -> Union[Dict[str, List[float]], "PdDataFrame"]:
     """Cross-validation with given parameters.
 
     Parameters
@@ -483,7 +503,7 @@ def cv(
         </tutorials/custom_metric_obj>` for details.
 
     maximize : bool
-        Whether to maximize the evaluataion metric (score or error).
+        Whether to maximize the evaluation metric (score or error).
 
     early_stopping_rounds: int
         Activates early stopping. Cross-Validation metric (average of validation
@@ -497,7 +517,7 @@ def cv(
         transformed versions of those.
     as_pandas : bool, default True
         Return pd.DataFrame when pandas is installed.
-        If False or pandas is not installed, return np.ndarray
+        If False or pandas is not installed, returns a dictionary.
     verbose_eval : bool, int, or None, default None
         Whether to display the progress. If None, progress will be displayed
         when np.ndarray is returned. If True, progress will be displayed at
@@ -539,10 +559,6 @@ def cv(
     -------
     evaluation history : list(string)
     """
-    if stratified is True and not SKLEARN_INSTALLED:
-        raise XGBoostError(
-            "sklearn needs to be installed in order to use stratified cv"
-        )
     if isinstance(metrics, str):
         metrics = [metrics]
     if isinstance(dtrain, _RefMixIn):
@@ -607,17 +623,23 @@ def cv(
             results[key + "-std"].append(std)
 
         if should_break:
-            for k in results.keys():  # pylint: disable=consider-iterating-dictionary
-                results[k] = results[k][: (booster.best_iteration + 1)]
+            # Only early stopping records a best iteration. Any other callback that
+            # stops the training keeps the results of every round it ran.
+            best_iteration = booster.attr("best_iteration")
+            if best_iteration is not None:
+                for k in results.keys():  # pylint: disable=consider-iterating-dictionary
+                    results[k] = results[k][: int(best_iteration) + 1]
             break
+
+    results_df: Union[Dict[str, List[float]], "PdDataFrame"] = results
     if as_pandas:
         try:
             import pandas as pd
-
-            results = pd.DataFrame.from_dict(results)
         except ImportError:
             pass
+        else:
+            results_df = pd.DataFrame.from_dict(results)
 
     callbacks_container.after_training(booster)
 
-    return results
+    return results_df

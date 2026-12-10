@@ -15,6 +15,7 @@
 #include "param.h"
 #include "sample_position.h"  // for SamplePosition
 #include "split_evaluator.h"
+#include "split_gain.h"        // for ThresholdLossChange
 #include "tree_view.h"         // for ScalarTreeView
 #include "xgboost/gradient.h"  // for GradientContainer
 #include "xgboost/json.h"
@@ -46,26 +47,27 @@ struct ColMakerTrainParam : XGBoostParameter<ColMakerTrainParam> {
   }
 
   /*! \brief whether need forward small to big search: default right */
-  inline bool NeedForwardSearch(float col_density, bool indicator) const {
+  bool NeedForwardSearch(float col_density, bool indicator) const {
     return default_direction == 2 ||
            (default_direction == 0 && (col_density < opt_dense_col) && !indicator);
   }
   /*! \brief whether need backward big to small search: default left */
-  inline bool NeedBackwardSearch() const { return default_direction != 2; }
+  bool NeedBackwardSearch() const { return default_direction != 2; }
 };
 
 DMLC_REGISTER_PARAMETER(ColMakerTrainParam);
 
 /*! \brief column-wise update to construct a tree */
-class ColMaker: public TreeUpdater {
+class ColMaker : public TreeUpdater {
  public:
-  explicit ColMaker(Context const *ctx) : TreeUpdater(ctx) {}
-  void Configure(const Args &args) override {
-    colmaker_param_.UpdateAllowUnknown(args);
+  explicit ColMaker(Context const *ctx)
+      : TreeUpdater(ctx), column_sampler_{std::make_shared<common::ColumnSampler>()} {}
+  std::set<std::string> Configure(const Args &args) override {
+    return UpdateAndGetUsedParameters(&colmaker_param_, args);
   }
 
-  void LoadConfig(Json const& in) override {
-    auto const& config = get<Object const>(in);
+  void LoadConfig(Json const &in) override {
+    auto const &config = get<Object const>(in);
     FromJson(config.at("colmaker_train_param"), &this->colmaker_param_);
   }
   void SaveConfig(Json *p_out) const override {
@@ -73,9 +75,7 @@ class ColMaker: public TreeUpdater {
     out["colmaker_train_param"] = ToJson(colmaker_param_);
   }
 
-  char const* Name() const override {
-    return "grow_colmaker";
-  }
+  char const *Name() const override { return "grow_colmaker"; }
 
   void LazyGetColumnDensity(DMatrix *dmat) {
     // Finds densities if we don't already have them
@@ -90,14 +90,13 @@ class ColMaker: public TreeUpdater {
       column_densities_.resize(column_size.size());
       for (auto i = 0u; i < column_densities_.size(); i++) {
         size_t nmiss = dmat->Info().num_row_ - column_size[i];
-        column_densities_[i] =
-            1.0f - (static_cast<float>(nmiss)) / dmat->Info().num_row_;
+        column_densities_[i] = 1.0f - (static_cast<float>(nmiss)) / dmat->Info().num_row_;
       }
     }
   }
 
   void Update(TrainParam const *param, GradientContainer *in_gpair, DMatrix *dmat,
-              common::Span<HostDeviceVector<bst_node_t>> /*out_position*/,
+              common::Span<HostDeviceVector<bst_node_t>> out_position,
               const std::vector<RegTree *> &trees) override {
     if (collective::IsDistributed()) {
       LOG(FATAL) << "Updater `grow_colmaker` or `exact` tree method doesn't "
@@ -115,21 +114,23 @@ class ColMaker: public TreeUpdater {
     }
     this->LazyGetColumnDensity(dmat);
     // rescale learning rate according to size of trees
-    interaction_constraints_.Configure(*param, dmat->Info().num_row_);
+    interaction_constraints_.Configure(*param, dmat->Info().num_col_);
     // build tree
-    auto gpair = in_gpair->FullGradOnly();
+    auto gpair = in_gpair->Grad();
     CHECK_EQ(gpair->Shape(1), 1) << MTNotImplemented();
-    for (auto tree : trees) {
+    for (std::size_t i = 0; i < trees.size(); ++i) {
       CHECK(ctx_);
-      Builder builder(*param, colmaker_param_, interaction_constraints_, ctx_, column_densities_);
-      builder.Update(gpair->Data()->ConstHostVector(), dmat, tree);
+      CHECK(!trees[i]->IsMultiTarget()) << "exact" << MTNotImplemented();
+      Builder builder(*param, colmaker_param_, interaction_constraints_, ctx_, column_densities_,
+                      column_sampler_);
+      builder.Update(gpair->Data()->ConstHostVector(), dmat, trees[i], &out_position[i]);
     }
   }
 
  protected:
   ColMakerTrainParam colmaker_param_;
-  // SplitEvaluator that will be cloned for each Builder
   std::vector<float> column_densities_;
+  std::shared_ptr<common::ColumnSampler> column_sampler_;
 
   FeatureInteractionConstraintHost interaction_constraints_;
   // data structure
@@ -138,7 +139,7 @@ class ColMaker: public TreeUpdater {
     /*! \brief statistics of data */
     GradStats stats;
     /*! \brief last feature value scanned */
-    bst_float last_fvalue { 0 };
+    bst_float last_fvalue{0};
     /*! \brief current best solution */
     SplitEntry best;
     // constructor
@@ -148,9 +149,9 @@ class ColMaker: public TreeUpdater {
     /*! \brief statics for node entry */
     GradStats stats;
     /*! \brief loss of this node, without split */
-    bst_float root_gain { 0.0f };
+    bst_float root_gain{0.0f};
     /*! \brief weight calculated related to current data */
-    bst_float weight { 0.0f };
+    bst_float weight{0.0f};
     /*! \brief current best solution */
     SplitEntry best;
     // constructor
@@ -159,23 +160,24 @@ class ColMaker: public TreeUpdater {
   // actual builder that runs the algorithm
   class Builder {
    public:
-    // constructor
     explicit Builder(const TrainParam &param, const ColMakerTrainParam &colmaker_train_param,
-                     FeatureInteractionConstraintHost _interaction_constraints,
-                     Context const *ctx, const std::vector<float> &column_densities)
+                     FeatureInteractionConstraintHost _interaction_constraints, Context const *ctx,
+                     const std::vector<float> &column_densities,
+                     std::shared_ptr<common::ColumnSampler> column_sampler)
         : param_(param),
           colmaker_train_param_{colmaker_train_param},
           ctx_{ctx},
-          tree_evaluator_(param_, column_densities.size(), DeviceOrd::CPU()),
+          column_sampler_{std::move(column_sampler)},
+          tree_evaluator_(param_, column_densities.size(), DeviceOrd::CPU(), 1u),
           interaction_constraints_{std::move(_interaction_constraints)},
           column_densities_(column_densities) {}
     // update one tree, growing
-    virtual void Update(const std::vector<GradientPair>& gpair,
-                        DMatrix* p_fmat,
-                        RegTree* p_tree) {
-      std::vector<int> newnodes;
+    void Update(std::vector<GradientPair> const &gpair, DMatrix *p_fmat, RegTree *p_tree,
+                HostDeviceVector<bst_node_t> *p_out_position) {
       this->InitData(gpair, *p_fmat);
-      this->InitNewNode(qexpand_, gpair, *p_fmat, *p_tree);
+      this->InitRoot(gpair, *p_fmat, *p_tree);
+
+      std::vector<int> newnodes;
       // We can check max_leaves too, but might break some grid searching pipelines.
       CHECK_GT(param_.max_depth, 0) << "exact tree method doesn't support unlimited depth.";
       for (int depth = 0; depth < param_.max_depth; ++depth) {
@@ -198,10 +200,6 @@ class ColMaker: public TreeUpdater {
         // if nothing left to be expand, break
         if (qexpand_.size() == 0) break;
       }
-      // set all the rest expanding nodes to leaf
-      for (const int nid : qexpand_) {
-        (*p_tree)[nid].SetLeaf(snode_[nid].weight * param_.learning_rate);
-      }
       // remember auxiliary statistics in the tree node
       for (int nid = 0; nid < p_tree->NumNodes(); ++nid) {
         auto &stat = p_tree->Stat(nid);
@@ -209,38 +207,52 @@ class ColMaker: public TreeUpdater {
         stat.base_weight = snode_[nid].weight;
         stat.sum_hess = static_cast<float>(snode_[nid].stats.sum_hess);
       }
+      p_tree->FinalizeLeaves(param_.learning_rate);
+      CHECK(p_out_position);
+      auto &h_position = p_out_position->HostVector();
+      h_position.resize(position_.size());
+      CHECK_EQ(row_is_valid_.size(), position_.size());
+      for (std::size_t i = 0; i < position_.size(); ++i) {
+        h_position[i] =
+            SamplePosition::Encode(SamplePosition::Decode(position_[i]), row_is_valid_[i]);
+      }
     }
 
    protected:
     // initialize temp data structure
-    inline void InitData(const std::vector<GradientPair>& gpair,
-                         const DMatrix& fmat) {
+    void InitData(const std::vector<GradientPair> &gpair, const DMatrix &fmat) {
       {
         // setup position
         position_.resize(gpair.size());
         CHECK_EQ(fmat.Info().num_row_, position_.size());
         std::fill(position_.begin(), position_.end(), 0);
+        row_is_valid_.assign(position_.size(), true);
         // mark delete for the deleted datas
         for (size_t ridx = 0; ridx < position_.size(); ++ridx) {
-          if (gpair[ridx].GetHess() < 0.0f) position_[ridx] = ~position_[ridx];
+          if (gpair[ridx].GetHess() < 0.0f) {
+            position_[ridx] = ~position_[ridx];
+            row_is_valid_[ridx] = false;
+          }
         }
         // mark subsample
         if (param_.subsample < 1.0f) {
           CHECK_EQ(param_.sampling_method, TrainParam::kUniform)
-            << "Only uniform sampling is supported, "
-            << "gradient-based sampling is only support by GPU Hist.";
+              << "Only uniform sampling is supported, "
+              << "gradient-based sampling is only support by the `hist` tree method.";
           std::bernoulli_distribution coin_flip(param_.subsample);
-          auto& rnd = common::GlobalRandom();
+          auto &rnd = ctx_->Rng();
           for (size_t ridx = 0; ridx < position_.size(); ++ridx) {
-            if (gpair[ridx].GetHess() < 0.0f) continue;
-            if (!coin_flip(rnd)) position_[ridx] = ~position_[ridx];
+            if (!row_is_valid_[ridx]) {
+              continue;
+            }
+            if (!coin_flip(rnd)) {
+              position_[ridx] = ~position_[ridx];
+              row_is_valid_[ridx] = false;
+            }
           }
         }
       }
       {
-        if (!column_sampler_) {
-          column_sampler_ = common::MakeColumnSampler(ctx_);
-        }
         column_sampler_->Init(ctx_, fmat.Info().num_col_, fmat.Info().feature_weights,
                               param_.colsample_bynode, param_.colsample_bylevel,
                               param_.colsample_bytree);
@@ -250,25 +262,22 @@ class ColMaker: public TreeUpdater {
         // reserve a small space
         stemp_.clear();
         stemp_.resize(this->ctx_->Threads(), std::vector<ThreadEntry>());
-        for (auto& i : stemp_) {
-          i.clear(); i.reserve(256);
+        for (auto &i : stemp_) {
+          i.clear();
+          i.reserve(256);
         }
         snode_.reserve(256);
       }
       {
         // expand query
-        qexpand_.reserve(256); qexpand_.clear();
-        qexpand_.push_back(0);
+        qexpand_.reserve(256);
+        qexpand_.clear();
+        qexpand_.push_back(RegTree::kRoot);
       }
     }
-    /*!
-     * \brief initialize the base_weight, root_gain,
-     *  and NodeEntry for all the new nodes in qexpand
-     */
-    void InitNewNode(const std::vector<int> &qexpand, const std::vector<GradientPair> &gpair,
-                     const DMatrix &fmat, RegTree const& tree) {
+    void InitNodeStats(const std::vector<int> &nodes, const std::vector<GradientPair> &gpair,
+                       const DMatrix &fmat, RegTree const &tree) {
       auto n_nodes = tree.NumNodes();
-      auto sc_tree = tree.HostScView();
       {
         // setup statistics space for each tree node
         for (auto &i : stemp_) {
@@ -276,23 +285,50 @@ class ColMaker: public TreeUpdater {
         }
         snode_.resize(n_nodes, NodeEntry());
       }
-      const MetaInfo& info = fmat.Info();
+      const MetaInfo &info = fmat.Info();
       // setup position
-      common::ParallelFor(info.num_row_, ctx_->Threads(), [&](auto ridx) {
-        int32_t const tid = omp_get_thread_num();
-        if (position_[ridx] < 0) return;
-        stemp_[tid][position_[ridx]].stats.Add(gpair[ridx]);
-      });
+      common::ParallelFor(info.num_row_, ctx_->Threads(),
+                          common::WithWorker([&](auto ridx, common::Worker worker) {
+                            int32_t const tid = worker.Id();
+                            if (position_[ridx] < 0) return;
+                            stemp_[tid][position_[ridx]].stats.Add(gpair[ridx]);
+                          }));
       // sum the per thread statistics together
-      for (int nid : qexpand) {
+      for (int nid : nodes) {
         GradStats stats;
-        for (auto& s : stemp_) {
+        for (auto &s : stemp_) {
           stats.Add(s[nid].stats);
         }
         // update node statistics
         snode_[nid].stats = stats;
       }
+    }
 
+    void InitRoot(std::vector<GradientPair> const &gpair, const DMatrix &fmat,
+                  RegTree const &tree) {
+      CHECK_EQ(qexpand_.size(), 1);
+      CHECK_EQ(qexpand_.front(), RegTree::kRoot);
+
+      this->InitNodeStats(qexpand_, gpair, fmat, tree);
+
+      auto evaluator = tree_evaluator_.GetEvaluator();
+      auto &root = snode_[RegTree::kRoot];
+      root.weight = static_cast<float>(evaluator.CalcWeight(RegTree::kRoot, param_, root.stats));
+      root.root_gain = static_cast<float>(evaluator.CalcGain(RegTree::kRoot, param_, root.stats));
+    }
+
+    /**
+     * @brief Initialize the base_weight, root_gain, and NodeEntry for all the new non-root nodes.
+     */
+    void InitNewNode(const std::vector<int> &qexpand, const std::vector<GradientPair> &gpair,
+                     const DMatrix &fmat, RegTree const &tree) {
+      for (auto nidx : qexpand) {
+        CHECK_NE(nidx, RegTree::kRoot);
+      }
+
+      this->InitNodeStats(qexpand, gpair, fmat, tree);
+
+      auto sc_tree = tree.HostScView();
       auto evaluator = tree_evaluator_.GetEvaluator();
       // calculating the weights
       for (bst_node_t nidx : qexpand) {
@@ -317,10 +353,9 @@ class ColMaker: public TreeUpdater {
     }
 
     // update enumeration solution
-    inline void UpdateEnumeration(
-        int nid, GradientPair gstats, bst_float fvalue, int d_step,
-        bst_uint fid, GradStats &c, std::vector<ThreadEntry> &temp, // NOLINT(*)
-        TreeEvaluator::SplitEvaluator<TrainParam> const &evaluator) const {
+    void UpdateEnumeration(int nid, GradientPair gstats, bst_float fvalue, int d_step, bst_uint fid,
+                           GradStats &c, std::vector<ThreadEntry> &temp,  // NOLINT
+                           TreeEvaluator::SplitEvaluator<TrainParam> const &evaluator) const {
       // get the statistics of nid
       ThreadEntry &e = temp[nid];
       // test if first hit, this is fine, because we set 0 during init
@@ -329,34 +364,27 @@ class ColMaker: public TreeUpdater {
         e.last_fvalue = fvalue;
       } else {
         // try to find a split
-        if (fvalue != e.last_fvalue &&
-            e.stats.sum_hess >= param_.min_child_weight) {
+        if (fvalue != e.last_fvalue && e.stats.sum_hess >= param_.min_child_weight) {
           c.SetSubstract(snode_[nid].stats, e.stats);
           if (c.sum_hess >= param_.min_child_weight) {
-            bst_float loss_chg {0};
+            bst_float loss_chg{0};
             if (d_step == -1) {
               loss_chg = static_cast<bst_float>(
-                  evaluator.CalcSplitGain(param_, nid, fid, c, e.stats) -
-                  snode_[nid].root_gain);
+                  evaluator.CalcSplitGain(param_, nid, fid, c, e.stats) - snode_[nid].root_gain);
               bst_float proposed_split = (fvalue + e.last_fvalue) * 0.5f;
-              if ( proposed_split == fvalue ) {
-                e.best.Update(loss_chg, fid, e.last_fvalue,
-                              d_step == -1, false, c, e.stats);
+              if (proposed_split == fvalue) {
+                e.best.Update(loss_chg, fid, e.last_fvalue, d_step == -1, false, c, e.stats);
               } else {
-                e.best.Update(loss_chg, fid, proposed_split,
-                              d_step == -1, false, c, e.stats);
+                e.best.Update(loss_chg, fid, proposed_split, d_step == -1, false, c, e.stats);
               }
             } else {
               loss_chg = static_cast<bst_float>(
-                  evaluator.CalcSplitGain(param_, nid, fid, e.stats, c) -
-                  snode_[nid].root_gain);
+                  evaluator.CalcSplitGain(param_, nid, fid, e.stats, c) - snode_[nid].root_gain);
               bst_float proposed_split = (fvalue + e.last_fvalue) * 0.5f;
-              if ( proposed_split == fvalue ) {
-                e.best.Update(loss_chg, fid, e.last_fvalue,
-                              d_step == -1, false, e.stats, c);
+              if (proposed_split == fvalue) {
+                e.best.Update(loss_chg, fid, e.last_fvalue, d_step == -1, false, e.stats, c);
               } else {
-                e.best.Update(loss_chg, fid, proposed_split,
-                              d_step == -1, false, e.stats, c);
+                e.best.Update(loss_chg, fid, proposed_split, d_step == -1, false, e.stats, c);
               }
             }
           }
@@ -367,11 +395,10 @@ class ColMaker: public TreeUpdater {
       }
     }
     // same as EnumerateSplit, with cacheline prefetch optimization
-    void EnumerateSplit(
-        const Entry *begin, const Entry *end, int d_step, bst_uint fid,
-        const std::vector<GradientPair> &gpair,
-        std::vector<ThreadEntry> &temp, // NOLINT(*)
-        TreeEvaluator::SplitEvaluator<TrainParam> const &evaluator) const {
+    void EnumerateSplit(const Entry *begin, const Entry *end, int d_step, bst_uint fid,
+                        const std::vector<GradientPair> &gpair,
+                        std::vector<ThreadEntry> &temp,  // NOLINT(*)
+                        TreeEvaluator::SplitEvaluator<TrainParam> const &evaluator) const {
       const std::vector<int> &qexpand = qexpand_;
       // clear all the temp statistics
       for (auto nid : qexpand) {
@@ -402,10 +429,10 @@ class ColMaker: public TreeUpdater {
         }
         for (i = 0, p = it; i < kBuffer; ++i, p += d_step) {
           const int nid = buf_position[i];
-          if (nid < 0 || !interaction_constraints_.Query(nid, fid)) { continue; }
-          this->UpdateEnumeration(nid, buf_gpair[i],
-                                  p->fvalue, d_step,
-                                  fid, c, temp, evaluator);
+          if (nid < 0 || !interaction_constraints_.Query(nid, fid)) {
+            continue;
+          }
+          this->UpdateEnumeration(nid, buf_gpair[i], p->fvalue, d_step, fid, c, temp, evaluator);
         }
       }
 
@@ -416,32 +443,27 @@ class ColMaker: public TreeUpdater {
       }
       for (it = align_end, i = 0; it != end; ++i, it += d_step) {
         const int nid = buf_position[i];
-        if (nid < 0 || !interaction_constraints_.Query(nid, fid)) { continue; }
-        this->UpdateEnumeration(nid, buf_gpair[i],
-                                it->fvalue, d_step,
-                                fid, c, temp, evaluator);
+        if (nid < 0 || !interaction_constraints_.Query(nid, fid)) {
+          continue;
+        }
+        this->UpdateEnumeration(nid, buf_gpair[i], it->fvalue, d_step, fid, c, temp, evaluator);
       }
       // finish updating all statistics, check if it is possible to include all sum statistics
       for (int nid : qexpand) {
         ThreadEntry &e = temp[nid];
         c.SetSubstract(snode_[nid].stats, e.stats);
-        if (e.stats.sum_hess >= param_.min_child_weight &&
-            c.sum_hess >= param_.min_child_weight) {
+        if (e.stats.sum_hess >= param_.min_child_weight && c.sum_hess >= param_.min_child_weight) {
           bst_float loss_chg;
           const bst_float gap = std::abs(e.last_fvalue) + kRtEps;
-          const bst_float delta = d_step == +1 ? gap: -gap;
+          const bst_float delta = d_step == +1 ? gap : -gap;
           if (d_step == -1) {
             loss_chg = static_cast<bst_float>(
-                evaluator.CalcSplitGain(param_, nid, fid, c, e.stats) -
-                snode_[nid].root_gain);
-            e.best.Update(loss_chg, fid, e.last_fvalue + delta, d_step == -1,
-                          false, c, e.stats);
+                evaluator.CalcSplitGain(param_, nid, fid, c, e.stats) - snode_[nid].root_gain);
+            e.best.Update(loss_chg, fid, e.last_fvalue + delta, d_step == -1, false, c, e.stats);
           } else {
             loss_chg = static_cast<bst_float>(
-                evaluator.CalcSplitGain(param_, nid, fid, e.stats, c) -
-                snode_[nid].root_gain);
-            e.best.Update(loss_chg, fid, e.last_fvalue + delta, d_step == -1,
-                          false, e.stats, c);
+                evaluator.CalcSplitGain(param_, nid, fid, e.stats, c) - snode_[nid].root_gain);
+            e.best.Update(loss_chg, fid, e.last_fvalue + delta, d_step == -1, false, e.stats, c);
           }
         }
       }
@@ -457,10 +479,11 @@ class ColMaker: public TreeUpdater {
           std::max(static_cast<int>(num_features / this->ctx_->Threads() / 32), 1);
       auto page = batch.GetView();
       common::ParallelFor(
-          num_features, ctx_->Threads(), common::Sched::Dyn(batch_size), [&](auto i) {
+          num_features, ctx_->Threads(), common::Sched::Dyn(batch_size),
+          common::WithWorker([&](auto i, common::Worker worker) {
             auto evaluator = tree_evaluator_.GetEvaluator();
             bst_feature_t const fid = feat_set[i];
-            int32_t const tid = omp_get_thread_num();
+            int32_t const tid = worker.Id();
             auto c = page[fid];
             const bool ind = c.size() != 0 && c[0].fvalue == c[c.size() - 1].fvalue;
             if (colmaker_train_param_.NeedForwardSearch(column_densities_[fid], ind)) {
@@ -471,7 +494,7 @@ class ColMaker: public TreeUpdater {
               this->EnumerateSplit(c.data() + c.size() - 1, c.data() - 1, -1, fid, gpair,
                                    stemp_[tid], evaluator);
             }
-          });
+          }));
     }
 
     // find splits at current level, do split per level
@@ -479,7 +502,7 @@ class ColMaker: public TreeUpdater {
                    std::vector<GradientPair> const &gpair, DMatrix *p_fmat, RegTree *p_tree) {
       auto evaluator = tree_evaluator_.GetEvaluator();
 
-      auto feat_set = column_sampler_->GetFeatureSet(depth);
+      auto feat_set = column_sampler_->GetFeatureSet(ctx_, depth);
       for (const auto &batch : p_fmat->GetBatches<SortedCSCPage>(ctx_)) {
         this->UpdateSolution(batch, feat_set->HostVector(), gpair);
       }
@@ -489,21 +512,18 @@ class ColMaker: public TreeUpdater {
       for (int nid : qexpand) {
         NodeEntry const &e = snode_[nid];
         // now we know the solution in snode[nid], set split
-        if (e.best.loss_chg > kRtEps) {
-          bst_float left_leaf_weight =
-              evaluator.CalcWeight(nid, param_, e.best.left_sum) *
-              param_.learning_rate;
-          bst_float right_leaf_weight =
-              evaluator.CalcWeight(nid, param_, e.best.right_sum) *
-              param_.learning_rate;
-          p_tree->ExpandNode(nid, e.best.SplitIndex(), e.best.split_value,
-                             e.best.DefaultLeft(), e.weight, left_leaf_weight,
-                             right_leaf_weight, e.best.loss_chg,
-                             e.stats.sum_hess,
-                             e.best.left_sum.GetHess(), e.best.right_sum.GetHess(),
-                             0);
+        if (ThresholdLossChange(e.best.loss_chg, e.root_gain) > 0.0f) {
+          float left_weight = evaluator.CalcWeight(nid, param_, e.best.left_sum);
+          float right_weight = evaluator.CalcWeight(nid, param_, e.best.right_sum);
+          p_tree->Expand(
+              {SplitInfo{nid, e.best.SplitIndex(), e.best.split_value, e.best.DefaultLeft()},
+               {e.weight, e.stats.sum_hess},
+               {left_weight, e.best.left_sum.GetHess()},
+               {right_weight, e.best.right_sum.GetHess()},
+               e.best.loss_chg},
+              0);
         } else {
-          (*p_tree)[nid].SetLeaf(e.weight * param_.learning_rate);
+          (*p_tree)[nid].SetLeaf(0.0f);
         }
       }
     }
@@ -535,9 +555,9 @@ class ColMaker: public TreeUpdater {
         }
       });
     }
-    // customization part
+
     // synchronize the best solution of each node
-    virtual void SyncBestSolution(const std::vector<int> &qexpand) {
+    void SyncBestSolution(const std::vector<int> &qexpand) {
       for (int nid : qexpand) {
         NodeEntry &e = snode_[nid];
         CHECK(this->ctx_);
@@ -546,8 +566,8 @@ class ColMaker: public TreeUpdater {
         }
       }
     }
-    virtual void SetNonDefaultPosition(const std::vector<int> &qexpand, DMatrix *p_fmat,
-                                       const RegTree &tree) {
+    void SetNonDefaultPosition(const std::vector<int> &qexpand, DMatrix *p_fmat,
+                               const RegTree &tree) {
       // step 1, classify the non-default data into right places
       auto sc_tree = tree.HostScView();
       std::vector<unsigned> fsplits;
@@ -586,15 +606,18 @@ class ColMaker: public TreeUpdater {
       position_[ridx] = SamplePosition::Encode(nidx, !is_invalid);
     }
     //  --data fields--
-    const TrainParam& param_;
-    const ColMakerTrainParam& colmaker_train_param_;
+    const TrainParam &param_;
+    const ColMakerTrainParam &colmaker_train_param_;
     // number of omp thread used during training
-    Context const* ctx_;
+    Context const *ctx_;
     std::shared_ptr<common::ColumnSampler> column_sampler_;
     // Instance Data: current node position in the tree of each instance
     std::vector<int> position_;
+    // Whether the row participates in training.  `position_` can be marked invalid internally
+    // after reaching a finished leaf, but the exported node positions should still include it.
+    std::vector<char> row_is_valid_;
     // PerThread x PerTreeNode: statistics for per thread construction
-    std::vector< std::vector<ThreadEntry> > stemp_;
+    std::vector<std::vector<ThreadEntry>> stemp_;
     /*! \brief TreeNode Data: statistics for each constructed node */
     std::vector<NodeEntry> snode_;
     /*! \brief queue of nodes to be expanded */

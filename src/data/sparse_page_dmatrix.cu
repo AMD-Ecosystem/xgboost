@@ -1,5 +1,5 @@
 /**
- * Copyright 2021-2024, XGBoost contributors
+ * Copyright 2021-2026, XGBoost contributors
  */
 #include <memory>   // for shared_ptr
 #include <utility>  // for move
@@ -56,7 +56,7 @@ BatchSet<EllpackPage> SparsePageDMatrix::GetEllpackBatches(Context const* ctx,
     auto cinfo = EllpackCacheInfo{param, this->cache_host_ratio_, this->missing_};
     CalcCacheMapping(ctx, this->IsDense(), cuts, min_cache_page_bytes_, this->ext_info_, true,
                      &cinfo);
-    CHECK_EQ(cinfo.cache_mapping.size(), this->ext_info_.n_batches)
+    CHECK_EQ(cinfo.NumBatchesCc(), this->ext_info_.n_batches)
         << "Page concatenation is only supported by the `ExtMemQuantileDMatrix`.";
     std::visit(
         [&](auto&& ptr) {
@@ -73,9 +73,8 @@ BatchSet<EllpackPage> SparsePageDMatrix::GetEllpackBatches(Context const* ctx,
     std::visit([&](auto&& ptr) { ptr->Reset(param); }, this->ellpack_page_source_);
   }
 
-  auto batch_set =
-      std::visit([this](auto&& ptr) { return BatchSet{BatchIterator<EllpackPage>{ptr}}; },
-                 this->ellpack_page_source_);
+  auto batch_set = std::visit([](auto&& ptr) { return BatchSet{BatchIterator<EllpackPage>{ptr}}; },
+                              this->ellpack_page_source_);
   return batch_set;
 }
 }  // namespace xgboost::data

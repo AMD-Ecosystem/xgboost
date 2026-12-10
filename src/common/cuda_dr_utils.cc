@@ -19,7 +19,7 @@
 #include "xgboost/string_view.h"  // for StringView
 
 namespace xgboost::cudr {
-CuDriverApi::CuDriverApi(std::int32_t cu_major, std::int32_t cu_minor, std::int32_t kdm_major) {
+CuDriverApi::CuDriverApi() {
 #if defined(XGBOOST_USE_CUDA)
   // similar to dlopen, but without the need to release a handle.
   auto safe_load = [](xgboost::StringView name, auto **fnptr) {
@@ -48,18 +48,6 @@ CuDriverApi::CuDriverApi(std::int32_t cu_major, std::int32_t cu_minor, std::int3
   safe_load("cuGetErrorName", &this->cuGetErrorName);
   safe_load("cuDeviceGetAttribute", &this->cuDeviceGetAttribute);
   safe_load("cuDeviceGet", &this->cuDeviceGet);
-#if defined(CUDA_HW_DECOM_AVAILABLE)
-  // CTK 12.8
-  if (((cu_major == 12 && cu_minor >= 8) || cu_major > 12) && (kdm_major >= 570)) {
-    safe_load("cuMemBatchDecompressAsync", &this->cuMemBatchDecompressAsync);
-  } else {
-    this->cuMemBatchDecompressAsync = nullptr;
-  }
-#else
-  (void)cu_major;
-  (void)cu_minor;
-  (void)kdm_major;
-#endif  // defined(CUDA_HW_DECOM_AVAILABLE)
   CHECK(this->cuMemGetAllocationGranularity);
 #elif defined(XGBOOST_USE_HIP)
   // HIP uses direct linking instead of runtime function loading
@@ -76,12 +64,7 @@ CuDriverApi::CuDriverApi(std::int32_t cu_major, std::int32_t cu_minor, std::int3
   this->cuGetErrorName = reinterpret_cast<decltype(this->cuGetErrorName)>(hipGetErrorName);
   this->cuDeviceGetAttribute = reinterpret_cast<decltype(this->cuDeviceGetAttribute)>(hipDeviceGetAttribute);
   this->cuDeviceGet = reinterpret_cast<decltype(this->cuDeviceGet)>(hipDeviceGet);
-  //this->cuMemBatchDecompressAsync = nullptr;  // Not available in HIP
-  (void)cu_major;
-  (void)cu_minor;
-  (void)kdm_major;
-#endif  // XGBOOST_USE_CUDA
-
+#endif  // defined(XGBOOST_USE_CUDA)
 }
 
 void CuDriverApi::ThrowIfError(CUresult status, StringView fn, std::int32_t line,
@@ -117,17 +100,9 @@ void CuDriverApi::ThrowIfError(CUresult status, StringView fn, std::int32_t line
 }
 
 [[nodiscard]] CuDriverApi &GetGlobalCuDriverApi() {
-  std::int32_t cu_major = -1, cu_minor = -1;
-  curt::GetDrVersionGlobal(&cu_major, &cu_minor);
-
-  std::int32_t kdm_major = -1, kdm_minor = -1;
-  if (!GetVersionFromSmiGlobal(&kdm_major, &kdm_minor)) {
-    kdm_major = -1;
-  }
-
   static std::once_flag flag;
   static std::unique_ptr<CuDriverApi> cu;
-  std::call_once(flag, [&] { cu = std::make_unique<CuDriverApi>(cu_major, cu_minor, kdm_major); });
+  std::call_once(flag, [&] { cu = std::make_unique<CuDriverApi>(); });
   return *cu;
 }
 

@@ -1,22 +1,25 @@
 /**
- * Copyright 2021-2024, XGBoost Contributors
+ * Copyright 2021-2026, XGBoost Contributors
  */
 #include "auc.h"
 
 #include <algorithm>
 #include <array>
-#include <atomic>
+#include <atomic>  // for atomic
 #include <functional>
 #include <limits>
 #include <memory>
-#include <numeric>
+#include <numeric>  // for accumulate
 #include <tuple>
 #include <utility>
 #include <vector>
 
-#include "../common/algorithm.h"        // ArgSort
+#include "../collective/aggregator.h"
+#include "../common/algorithm.h"  // ArgSort
+#include "../common/kernel.h"
 #include "../common/math.h"
 #include "../common/optional_weight.h"  // OptionalWeights
+#include "../common/threading_utils.h"  // ParallelFor, WithWorker
 #include "metric_common.h"              // MetricNoCache
 #include "xgboost/context.h"
 #include "xgboost/host_device_vector.h"
@@ -32,10 +35,10 @@ DMLC_REGISTRY_FILE_TAG(auc);
  * handle the normalization.
  */
 template <typename Fn>
-std::tuple<double, double, double>
-BinaryAUC(common::Span<float const> predts, linalg::VectorView<float const> labels,
-          common::OptionalWeights weights,
-          std::vector<size_t> const &sorted_idx, Fn &&area_fn) {
+std::tuple<double, double, double> BinaryAUC(common::Span<float const> predts,
+                                             linalg::VectorView<float const> labels,
+                                             common::OptionalWeights weights,
+                                             std::vector<size_t> const& sorted_idx, Fn&& area_fn) {
   CHECK_NE(labels.Size(), 0);
   CHECK_EQ(labels.Size(), predts.size());
   auto p_predts = predts.data();
@@ -70,7 +73,8 @@ BinaryAUC(common::Span<float const> predts, linalg::VectorView<float const> labe
 }
 
 /**
- * Calculate AUC for multi-class classification problem using 1-vs-rest approach.
+ * Calculate AUC for multi-class classification using 1-vs-rest, or for multi-label
+ * classification by evaluating each target independently.
  *
  * TODO(jiaming): Use better algorithms like:
  *
@@ -78,30 +82,38 @@ BinaryAUC(common::Span<float const> predts, linalg::VectorView<float const> labe
  *   Machine Learning Models
  */
 template <typename BinaryAUC>
-double MultiClassOVR(Context const *ctx, common::Span<float const> predts, MetaInfo const &info,
-                     size_t n_classes, int32_t n_threads, BinaryAUC &&binary_auc) {
-  CHECK_NE(n_classes, 0);
+double MultiAUC(Context const* ctx, common::Span<float const> predts, MetaInfo const& info,
+                std::size_t n_targets, std::int32_t n_threads, MultiAUCType type,
+                BinaryAUC&& binary_auc) {
+  CHECK_NE(n_targets, 0);
   auto const labels = info.labels.HostView();
   if (labels.Shape(0) != 0) {
-    CHECK_EQ(labels.Shape(1), 1) << "AUC doesn't support multi-target model.";
+    if (type == MultiAUCType::kMultiClass) {
+      CHECK_EQ(labels.Shape(1), 1);
+    } else {
+      CHECK_EQ(labels.Shape(1), n_targets);
+    }
   }
+  auto n_samples = labels.Shape(0);
+  CHECK_EQ(predts.size(), n_samples * n_targets);
 
-  std::vector<double> results_storage(n_classes * 3, 0);
-  auto results = linalg::MakeTensorView(ctx, results_storage, n_classes, 3);
+  std::vector<double> results_storage(n_targets * 3, 0);
+  auto results = linalg::MakeTensorView(ctx, results_storage, n_targets, 3);
   auto local_area = results.Slice(linalg::All(), 0);
   auto tp = results.Slice(linalg::All(), 1);
   auto auc = results.Slice(linalg::All(), 2);
 
   auto weights = common::OptionalWeights{info.weights_.ConstHostSpan()};
-  auto predts_t = linalg::MakeTensorView(ctx, predts, info.num_row_, n_classes);
+  auto predts_t = linalg::MakeTensorView(ctx, predts, n_samples, n_targets);
 
-  if (info.labels.Size() != 0) {
-    common::ParallelFor(n_classes, n_threads, [&](auto c) {
-      std::vector<float> proba(info.labels.Size());
-      std::vector<float> response(info.labels.Size());
+  if (n_samples != 0) {
+    common::ParallelFor(n_targets, n_threads, [&](auto c) {
+      std::vector<float> proba(n_samples);
+      std::vector<float> response(n_samples);
       for (size_t i = 0; i < proba.size(); ++i) {
         proba[i] = predts_t(i, c);
-        response[i] = labels(i) == c ? 1.0f : 0.0;
+        response[i] =
+            type == MultiAUCType::kMultiClass ? static_cast<float>(labels(i) == c) : labels(i, c);
       }
       double fp;
       std::tie(fp, tp(c), auc(c)) = binary_auc(
@@ -110,34 +122,37 @@ double MultiClassOVR(Context const *ctx, common::Span<float const> predts, MetaI
     });
   }
 
-  // we have 2 averages going in here, first is among workers, second is among
-  // classes. allreduce sums up fp/tp auc for each class.
-  auto rc = collective::GlobalSum(ctx, info, results);
+  // We have 2 averages going in here, first among workers, then among outputs.
+  // Allreduce sums up fp/tp/auc for each output.
+  auto rc = collective::GlobalSum(ctx, results);
   collective::SafeColl(rc);
 
   double auc_sum{0};
-  double tp_sum{0};
-  for (size_t c = 0; c < n_classes; ++c) {
-    if (local_area(c) != 0) {
-      // normalize and weight it by prevalence.  After allreduce, `local_area`
-      // means the total covered area (not area under curve, rather it's the
-      // accessible area for each worker) for each class.
-      auc_sum += auc(c) / local_area(c) * tp(c);
-      tp_sum += tp(c);
+  // Sum of class prevalence for multiclass ROC, or the output count for macro averaging.
+  double weight_sum{0};
+  for (size_t c = 0; c < n_targets; ++c) {
+    if (local_area(c) > 0 && !std::isnan(auc(c))) {
+      // Normalize each output. After allreduce, `local_area` means the total covered area
+      // (not area under curve, rather it's the accessible area for each
+      // worker). Multiclass uses the existing prevalence weight, while multi-label uses
+      // macro averaging.
+      auto weight = type == MultiAUCType::kMultiClass ? tp(c) : 1.0;
+      auc_sum += auc(c) / local_area(c) * weight;
+      weight_sum += weight;
     } else {
       auc_sum = std::numeric_limits<double>::quiet_NaN();
       break;
     }
   }
-  if (tp_sum == 0 || std::isnan(auc_sum)) {
+  if (weight_sum == 0 || std::isnan(auc_sum)) {
     auc_sum = std::numeric_limits<double>::quiet_NaN();
   } else {
-    auc_sum /= tp_sum;
+    auc_sum /= weight_sum;
   }
   return auc_sum;
 }
 
-std::tuple<double, double, double> BinaryROCAUC(Context const *ctx,
+std::tuple<double, double, double> BinaryROCAUC(Context const* ctx,
                                                 common::Span<float const> predts,
                                                 linalg::VectorView<float const> labels,
                                                 common::OptionalWeights weights) {
@@ -182,11 +197,11 @@ double GroupRankingROC(Context const* ctx, common::Span<float const> predts,
 }
 
 /**
- * \brief PR-AUC for binary classification.
+ * @brief PR-AUC for binary classification.
  *
  *   https://doi.org/10.1371/journal.pone.0092209
  */
-std::tuple<double, double, double> BinaryPRAUC(Context const *ctx, common::Span<float const> predts,
+std::tuple<double, double, double> BinaryPRAUC(Context const* ctx, common::Span<float const> predts,
                                                linalg::VectorView<float const> labels,
                                                common::OptionalWeights weights) {
   auto const sorted_idx =
@@ -213,108 +228,169 @@ std::tuple<double, double, double> BinaryPRAUC(Context const *ctx, common::Span<
  * Cast LTR problem to binary classification problem by comparing pairs.
  */
 template <bool is_roc>
-std::pair<double, uint32_t> RankingAUC(Context const *ctx, std::vector<float> const &predts,
-                                       MetaInfo const &info, int32_t n_threads) {
+std::pair<double, uint32_t> RankingAUC(Context const* ctx, std::vector<float> const& predts,
+                                       MetaInfo const& info, int32_t n_threads) {
   CHECK_GE(info.group_ptr_.size(), 2);
   uint32_t n_groups = info.group_ptr_.size() - 1;
   auto s_predts = common::Span<float const>{predts};
   auto labels = info.labels.View(ctx->Device());
   auto s_weights = info.weights_.ConstHostSpan();
 
-  std::atomic<uint32_t> invalid_groups{0};
-
-  std::vector<double> auc_tloc(n_threads, 0);
-  common::ParallelFor(n_groups, n_threads, [&](size_t g) {
-    g += 1;  // indexing needs to start from 1
-    size_t cnt = info.group_ptr_[g] - info.group_ptr_[g - 1];
-    float w = s_weights.empty() ? 1.0f : s_weights[g - 1];
-    auto g_predts = s_predts.subspan(info.group_ptr_[g - 1], cnt);
-    auto g_labels = labels.Slice(linalg::Range(info.group_ptr_[g - 1], info.group_ptr_[g]));
-    double auc;
-    if (is_roc && g_labels.Size() < 3) {
-      // With 2 documents, there's only 1 comparison can be made.  So either
-      // TP or FP will be zero.
-      invalid_groups++;
-      auc = 0;
-    } else {
-      if (is_roc) {
-        auc = GroupRankingROC(ctx, g_predts, g_labels, w);
-      } else {
-        auc = std::get<2>(BinaryPRAUC(ctx, g_predts, g_labels, common::OptionalWeights{w}));
-      }
-      if (std::isnan(auc)) {
-        invalid_groups++;
-        auc = 0;
-      }
-    }
-    auc_tloc[omp_get_thread_num()] += auc;
-  });
-  double sum_auc = std::accumulate(auc_tloc.cbegin(), auc_tloc.cend(), 0.0);
-
-  return std::make_pair(sum_auc, n_groups - invalid_groups);
+  CHECK_GE(n_threads, 1);
+  n_threads = std::min(static_cast<std::uint32_t>(n_threads), n_groups);
+  std::vector<double> auc_sums(n_threads, 0.0);
+  std::atomic<std::uint32_t> invalid_groups{0};
+  common::ParallelFor(
+      n_groups, n_threads, common::WithWorker([&](std::size_t g, common::Worker worker) {
+        auto begin = info.group_ptr_[g], end = info.group_ptr_[g + 1];
+        float w = s_weights.empty() ? 1.0f : s_weights[g];
+        auto g_predts = s_predts.subspan(begin, end - begin);
+        auto g_labels = labels.Slice(linalg::Range(begin, end));
+        if (is_roc && g_labels.Size() < 3) {
+          // With 2 documents, there's only 1 comparison can be made.  So either
+          // TP or FP will be zero.
+          ++invalid_groups;
+          return;
+        }
+        auto auc =
+            is_roc ? GroupRankingROC(ctx, g_predts, g_labels, w)
+                   : std::get<2>(BinaryPRAUC(ctx, g_predts, g_labels, common::OptionalWeights{w}));
+        if (std::isnan(auc)) {
+          ++invalid_groups;
+        } else {
+          auc_sums[worker.Id()] += auc;
+        }
+      }));
+  auto sum_auc = std::accumulate(auc_sums.cbegin(), auc_sums.cend(), 0.0);
+  return {sum_auc, n_groups - invalid_groups.load()};
 }
+
+namespace {
+template <AUCCurve curve>
+std::tuple<double, double, double> BinaryAUCCpu(Context const* ctx,
+                                                HostDeviceVector<float> const& preds,
+                                                MetaInfo const& info,
+                                                std::shared_ptr<cuda_impl::DeviceAUCCache>*) {
+  auto labels = info.labels.HostView().Slice(linalg::All(), 0);
+  auto weights = common::OptionalWeights{info.weights_.ConstHostSpan()};
+  if constexpr (curve == AUCCurve::kROC) {
+    return BinaryROCAUC(ctx, preds.ConstHostSpan(), labels, weights);
+  } else {
+    return BinaryPRAUC(ctx, preds.ConstHostSpan(), labels, weights);
+  }
+}
+
+template <AUCCurve curve>
+double MultiAUCCpu(Context const* ctx, HostDeviceVector<float> const& preds, MetaInfo const& info,
+                   std::shared_ptr<cuda_impl::DeviceAUCCache>*, std::size_t n_outputs,
+                   MultiAUCType type) {
+  if constexpr (curve == AUCCurve::kROC) {
+    return MultiAUC(ctx, preds.ConstHostSpan(), info, n_outputs, ctx->Threads(), type,
+                    BinaryROCAUC);
+  } else {
+    return MultiAUC(ctx, preds.ConstHostSpan(), info, n_outputs, ctx->Threads(), type, BinaryPRAUC);
+  }
+}
+
+template <AUCCurve curve>
+std::pair<double, std::uint32_t> RankingAUCCpu(Context const* ctx,
+                                               HostDeviceVector<float> const& preds,
+                                               MetaInfo const& info,
+                                               std::shared_ptr<cuda_impl::DeviceAUCCache>*) {
+  if constexpr (curve == AUCCurve::kPR) {
+    auto labels = info.labels.Data()->ConstHostSpan();
+    if (std::any_of(labels.cbegin(), labels.cend(), PRAUCLabelInvalid{})) {
+      InvalidLabels();
+    }
+  }
+  return RankingAUC<curve == AUCCurve::kROC>(ctx, preds.ConstHostVector(), info, ctx->Threads());
+}
+
+auto const kRegisterBinaryROCCpu = common::KernelRegistration<BinaryAUCKernel<AUCCurve::kROC>>{
+    DeviceOrd::kCPU, &BinaryAUCCpu<AUCCurve::kROC>};
+auto const kRegisterMultiROCCpu = common::KernelRegistration<MultiAUCKernel<AUCCurve::kROC>>{
+    DeviceOrd::kCPU, &MultiAUCCpu<AUCCurve::kROC>};
+auto const kRegisterRankingROCCpu = common::KernelRegistration<RankingAUCKernel<AUCCurve::kROC>>{
+    DeviceOrd::kCPU, &RankingAUCCpu<AUCCurve::kROC>};
+auto const kRegisterBinaryPRCpu = common::KernelRegistration<BinaryAUCKernel<AUCCurve::kPR>>{
+    DeviceOrd::kCPU, &BinaryAUCCpu<AUCCurve::kPR>};
+auto const kRegisterMultiPRCpu = common::KernelRegistration<MultiAUCKernel<AUCCurve::kPR>>{
+    DeviceOrd::kCPU, &MultiAUCCpu<AUCCurve::kPR>};
+auto const kRegisterRankingPRCpu = common::KernelRegistration<RankingAUCKernel<AUCCurve::kPR>>{
+    DeviceOrd::kCPU, &RankingAUCCpu<AUCCurve::kPR>};
+}  // namespace
 
 template <typename Curve>
 class EvalAUC : public MetricNoCache {
-  double Eval(const HostDeviceVector<bst_float> &preds, const MetaInfo &info) override {
-    double auc {0};
-    if (ctx_->Device().IsCUDA()) {
-      preds.SetDevice(ctx_->Device());
-      info.labels.SetDevice(ctx_->Device());
-      info.weights_.SetDevice(ctx_->Device());
+  double Eval(const HostDeviceVector<bst_float>& preds, const MetaInfo& info) override {
+    if (info.group_ptr_.empty()) {
+      CheckRowWeights(info);
     }
-    //  We use the global size to handle empty dataset.
-    std::array<bst_idx_t, 2> meta{info.labels.Size(), preds.Size()};
-    if (!info.IsVerticalFederated()) {
-      auto rc = collective::Allreduce(
-          ctx_,
-          linalg::MakeTensorView(DeviceOrd::CPU(), common::Span{meta.data(), meta.size()},
-                                 meta.size()),
-          collective::Op::kMax);
-      collective::SafeColl(rc);
-    }
-    if (meta[0] == 0) {
+    double auc{0};
+    // Use global metadata so empty workers enter the same metric path as nonempty workers.
+    std::array<bst_idx_t, 4> meta{info.labels.Size(), preds.Size(), info.labels.Shape(1),
+                                  !info.group_ptr_.empty()};
+    auto rc = collective::Allreduce(
+        ctx_,
+        linalg::MakeTensorView(DeviceOrd::CPU(), common::Span{meta.data(), meta.size()},
+                               meta.size()),
+        collective::Op::kMax);
+    collective::SafeColl(rc);
+    auto [n_labels, n_predts, n_targets, is_ranking] = meta;
+
+    if (n_labels == 0) {
       // Empty across all workers, which is not supported.
       auc = std::numeric_limits<double>::quiet_NaN();
-    } else if (!info.group_ptr_.empty()) {
+    } else if (is_ranking) {
       /**
        * learning to rank
        */
-      if (!info.weights_.Empty()) {
-        CHECK_EQ(info.weights_.Size(), info.group_ptr_.size() - 1);
+      if (n_targets > 1) {
+        LOG(FATAL) << "AUC and AUCPR do not support multi-output learning-to-rank.";
       }
-      uint32_t valid_groups = 0;
+      CHECK_EQ(n_predts, n_labels) << "Invalid shape of labels and predictions for AUC.";
+
+      std::uint32_t valid_groups = 0;
       if (info.labels.Size() != 0) {
-        CHECK_EQ(info.group_ptr_.back(), info.labels.Size());
-        std::tie(auc, valid_groups) =
-            static_cast<Curve *>(this)->EvalRanking(preds, info);
+        CHECK_GE(info.group_ptr_.size(), 2);
+        if (!info.weights_.Empty()) {
+          CHECK_EQ(info.weights_.Size(), info.group_ptr_.size() - 1);
+        }
+        CHECK_EQ(info.group_ptr_.back(), info.labels.Shape(0));
+        std::tie(auc, valid_groups) = static_cast<Curve*>(this)->EvalRanking(preds, info);
       }
-      if (valid_groups != info.group_ptr_.size() - 1) {
+      auto n_groups = info.group_ptr_.empty() ? 0 : info.group_ptr_.size() - 1;
+      if (valid_groups != n_groups) {
         InvalidGroupAUC();
       }
 
-      auc = collective::GlobalRatio(ctx_, info, auc, static_cast<double>(valid_groups));
+      auc = collective::GlobalRatio(ctx_, auc, static_cast<double>(valid_groups));
       if (!std::isnan(auc)) {
         CHECK_LE(auc, 1.0 + kRtEps) << "Total AUC across groups: " << auc * valid_groups
                                     << ", valid groups: " << valid_groups;
       }
-    } else if (meta[0] != meta[1] && meta[1] % meta[0] == 0) {
+    } else if (n_targets > 1) {
+      if (n_predts > n_labels && n_predts % n_labels == 0) {
+        LOG(FATAL) << "AUC and AUCPR do not support multi-target-multi-class classification.";
+      }
+      CHECK_EQ(n_predts, n_labels) << "Invalid shape of labels and predictions for AUC.";
+      auc = static_cast<Curve*>(this)->EvalMultiLabel(preds, info, n_targets);
+    } else if (n_predts != n_labels) {
       /**
        * multi class
        */
-      size_t n_classes = meta[1] / meta[0];
-      CHECK_NE(n_classes, 0);
-      auc = static_cast<Curve *>(this)->EvalMultiClass(preds, info, n_classes);
+      CHECK_GT(n_predts, n_labels) << "Invalid shape of labels and predictions for AUC.";
+      CHECK_EQ(n_predts % n_labels, 0) << "Invalid shape of labels and predictions for AUC.";
+      auc = static_cast<Curve*>(this)->EvalMultiClass(preds, info, n_predts / n_labels);
     } else {
       /**
        * binary classification
        */
       double fp{0}, tp{0};
       if (!(preds.Empty() || info.labels.Size() == 0)) {
-        std::tie(fp, tp, auc) =
-            static_cast<Curve *>(this)->EvalBinary(preds, info);
+        std::tie(fp, tp, auc) = static_cast<Curve*>(this)->EvalBinary(preds, info);
       }
-      auc = collective::GlobalRatio(ctx_, info, auc, fp * tp);
+      auc = collective::GlobalRatio(ctx_, auc, fp * tp);
       if (!std::isnan(auc)) {
         CHECK_LE(auc, 1.0 + kRtEps);
         auc = std::min(auc, 1.0);
@@ -328,157 +404,69 @@ class EvalAUC : public MetricNoCache {
 };
 
 class EvalROCAUC : public EvalAUC<EvalROCAUC> {
-  std::shared_ptr<DeviceAUCCache> d_cache_;
+  std::shared_ptr<cuda_impl::DeviceAUCCache> d_cache_;
 
  public:
-  std::pair<double, uint32_t> EvalRanking(HostDeviceVector<float> const &predts,
-                                          MetaInfo const &info) {
-    double auc{0};
-    uint32_t valid_groups = 0;
-    auto n_threads = ctx_->Threads();
-    if (ctx_->IsCUDA()) {
-      std::tie(auc, valid_groups) =
-          GPURankingAUC(ctx_, predts.ConstDeviceSpan(), info, &this->d_cache_);
-    } else {
-      std::tie(auc, valid_groups) =
-          RankingAUC<true>(ctx_, predts.ConstHostVector(), info, n_threads);
-    }
-    return std::make_pair(auc, valid_groups);
+  std::tuple<double, double, double> EvalBinary(HostDeviceVector<float> const& preds,
+                                                MetaInfo const& info) {
+    return common::DispatchKernel<BinaryAUCKernel<AUCCurve::kROC>>(ctx_, preds, info, &d_cache_);
   }
 
-  double EvalMultiClass(HostDeviceVector<float> const &predts,
-                        MetaInfo const &info, size_t n_classes) {
-    double auc{0};
-    auto n_threads = ctx_->Threads();
-    CHECK_NE(n_classes, 0);
-    if (ctx_->IsCUDA()) {
-      auc = GPUMultiClassROCAUC(ctx_, predts.ConstDeviceSpan(), info, &this->d_cache_, n_classes);
-    } else {
-      auc = MultiClassOVR(ctx_, predts.ConstHostVector(), info, n_classes, n_threads, BinaryROCAUC);
-    }
-    return auc;
+  double EvalMultiClass(HostDeviceVector<float> const& preds, MetaInfo const& info,
+                        std::size_t n_classes) {
+    return common::DispatchKernel<MultiAUCKernel<AUCCurve::kROC>>(
+        ctx_, preds, info, &d_cache_, n_classes, MultiAUCType::kMultiClass);
   }
 
-  std::tuple<double, double, double>
-  EvalBinary(HostDeviceVector<float> const &predts, MetaInfo const &info) {
-    double fp, tp, auc;
-    if (ctx_->IsCUDA()) {
-      std::tie(fp, tp, auc) =
-          GPUBinaryROCAUC(ctx_, predts.ConstDeviceSpan(), info, &this->d_cache_);
-    } else {
-      std::tie(fp, tp, auc) = BinaryROCAUC(ctx_, predts.ConstHostVector(),
-                                           info.labels.HostView().Slice(linalg::All(), 0),
-                                           common::OptionalWeights{info.weights_.ConstHostSpan()});
-    }
-    return std::make_tuple(fp, tp, auc);
+  double EvalMultiLabel(HostDeviceVector<float> const& preds, MetaInfo const& info,
+                        std::size_t n_targets) {
+    return common::DispatchKernel<MultiAUCKernel<AUCCurve::kROC>>(
+        ctx_, preds, info, &d_cache_, n_targets, MultiAUCType::kMultiLabel);
   }
 
- public:
-  [[nodiscard]] char const* Name() const override {
-    return "auc";
+  std::pair<double, std::uint32_t> EvalRanking(HostDeviceVector<float> const& preds,
+                                               MetaInfo const& info) {
+    return common::DispatchKernel<RankingAUCKernel<AUCCurve::kROC>>(ctx_, preds, info, &d_cache_);
   }
+
+  [[nodiscard]] char const* Name() const override { return "auc"; }
 };
 
 XGBOOST_REGISTER_METRIC(EvalAUC, "auc")
-.describe("Receiver Operating Characteristic Area Under the Curve.")
-.set_body([](const char*) { return new EvalROCAUC(); });
-
-#if !defined(XGBOOST_USE_CUDA) && !defined(XGBOOST_USE_HIP)
-std::tuple<double, double, double> GPUBinaryROCAUC(Context const *, common::Span<float const>,
-                                                   MetaInfo const &,
-                                                   std::shared_ptr<DeviceAUCCache> *) {
-  common::AssertGPUSupport();
-  return {};
-}
-
-double GPUMultiClassROCAUC(Context const *, common::Span<float const>, MetaInfo const &,
-                           std::shared_ptr<DeviceAUCCache> *, std::size_t) {
-  common::AssertGPUSupport();
-  return 0.0;
-}
-
-std::pair<double, std::uint32_t> GPURankingAUC(Context const *, common::Span<float const>,
-                                               MetaInfo const &,
-                                               std::shared_ptr<DeviceAUCCache> *) {
-  common::AssertGPUSupport();
-  return {};
-}
-struct DeviceAUCCache {};
-#endif  // !defined(XGBOOST_USE_CUDA) && !defined(XGBOOST_USE_HIP)
+    .describe("Receiver Operating Characteristic Area Under the Curve.")
+    .set_body([](const char*) { return new EvalROCAUC(); });
 
 class EvalPRAUC : public EvalAUC<EvalPRAUC> {
-  std::shared_ptr<DeviceAUCCache> d_cache_;
+  std::shared_ptr<cuda_impl::DeviceAUCCache> d_cache_;
 
  public:
-  std::tuple<double, double, double>
-  EvalBinary(HostDeviceVector<float> const &predts, MetaInfo const &info) {
-    double pr, re, auc;
-    if (ctx_->IsCUDA()) {
-      std::tie(pr, re, auc) = GPUBinaryPRAUC(ctx_, predts.ConstDeviceSpan(), info, &this->d_cache_);
-    } else {
-      std::tie(pr, re, auc) =
-          BinaryPRAUC(ctx_, predts.ConstHostSpan(), info.labels.HostView().Slice(linalg::All(), 0),
-                      common::OptionalWeights{info.weights_.ConstHostSpan()});
-    }
-    return std::make_tuple(pr, re, auc);
+  std::tuple<double, double, double> EvalBinary(HostDeviceVector<float> const& preds,
+                                                MetaInfo const& info) {
+    return common::DispatchKernel<BinaryAUCKernel<AUCCurve::kPR>>(ctx_, preds, info, &d_cache_);
   }
 
-  double EvalMultiClass(HostDeviceVector<float> const &predts, MetaInfo const &info,
-                        size_t n_classes) {
-    if (ctx_->IsCUDA()) {
-      return GPUMultiClassPRAUC(ctx_, predts.ConstDeviceSpan(), info, &d_cache_, n_classes);
-    } else {
-      auto n_threads = this->ctx_->Threads();
-      return MultiClassOVR(ctx_, predts.ConstHostSpan(), info, n_classes, n_threads, BinaryPRAUC);
-    }
+  double EvalMultiClass(HostDeviceVector<float> const& preds, MetaInfo const& info,
+                        std::size_t n_classes) {
+    return common::DispatchKernel<MultiAUCKernel<AUCCurve::kPR>>(
+        ctx_, preds, info, &d_cache_, n_classes, MultiAUCType::kMultiClass);
   }
 
-  std::pair<double, uint32_t> EvalRanking(HostDeviceVector<float> const &predts,
-                                          MetaInfo const &info) {
-    double auc{0};
-    uint32_t valid_groups = 0;
-    auto n_threads = ctx_->Threads();
-    if (ctx_->IsCUDA()) {
-      std::tie(auc, valid_groups) =
-          GPURankingPRAUC(ctx_, predts.ConstDeviceSpan(), info, &d_cache_);
-    } else {
-      auto labels = info.labels.Data()->ConstHostSpan();
-      if (std::any_of(labels.cbegin(), labels.cend(), PRAUCLabelInvalid{})) {
-        InvalidLabels();
-      }
-      std::tie(auc, valid_groups) =
-          RankingAUC<false>(ctx_, predts.ConstHostVector(), info, n_threads);
-    }
-    return std::make_pair(auc, valid_groups);
+  double EvalMultiLabel(HostDeviceVector<float> const& preds, MetaInfo const& info,
+                        std::size_t n_targets) {
+    return common::DispatchKernel<MultiAUCKernel<AUCCurve::kPR>>(
+        ctx_, preds, info, &d_cache_, n_targets, MultiAUCType::kMultiLabel);
   }
 
- public:
-  [[nodiscard]] const char *Name() const override { return "aucpr"; }
+  std::pair<double, std::uint32_t> EvalRanking(HostDeviceVector<float> const& preds,
+                                               MetaInfo const& info) {
+    return common::DispatchKernel<RankingAUCKernel<AUCCurve::kPR>>(ctx_, preds, info, &d_cache_);
+  }
+
+  [[nodiscard]] char const* Name() const override { return "aucpr"; }
 };
 
 XGBOOST_REGISTER_METRIC(AUCPR, "aucpr")
     .describe("Area under PR curve for both classification and rank.")
-    .set_body([](char const *) { return new EvalPRAUC{}; });
+    .set_body([](char const*) { return new EvalPRAUC{}; });
 
-#if !defined(XGBOOST_USE_CUDA) && !defined(XGBOOST_USE_HIP)
-std::tuple<double, double, double> GPUBinaryPRAUC(Context const *, common::Span<float const>,
-                                                  MetaInfo const &,
-                                                  std::shared_ptr<DeviceAUCCache> *) {
-  common::AssertGPUSupport();
-  return {};
-}
-
-double GPUMultiClassPRAUC(Context const *, common::Span<float const>, MetaInfo const &,
-                          std::shared_ptr<DeviceAUCCache> *, std::size_t) {
-  common::AssertGPUSupport();
-  return {};
-}
-
-std::pair<double, std::uint32_t> GPURankingPRAUC(Context const *, common::Span<float const>,
-                                                 MetaInfo const &,
-                                                 std::shared_ptr<DeviceAUCCache> *) {
-  common::AssertGPUSupport();
-  return {};
-}
-#endif
 }  // namespace xgboost::metric

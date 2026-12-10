@@ -6,7 +6,6 @@ import pytest
 import xgboost as xgb
 from xgboost import testing as tm
 from xgboost.compat import is_dataframe
-from xgboost.core import DataSplitMode
 
 pytestmark = pytest.mark.skipif(
     tm.no_arrow()["condition"] or tm.no_pandas()["condition"],
@@ -35,6 +34,16 @@ class TestArrowTable:
         dm = xgb.DMatrix(table)
         assert dm.num_row() == 2
         assert dm.num_col() == 4
+
+    @pytest.mark.parametrize("DMatrixT", [xgb.DMatrix, xgb.QuantileDMatrix])
+    def test_arrow_table_with_custom_feature_names(self, DMatrixT):
+        table = pa.table({"a": [1, 2], "b": [1.0, 2.0]})
+        dm = DMatrixT(table)
+        assert dm.feature_names == ["a", "b"]
+
+        dm = DMatrixT(table, feature_names=["x", "y"])
+        assert dm.feature_names == ["x", "y"]
+        assert dm.feature_types == ["int", "float"]
 
     def test_arrow_table_with_label(self):
         df = pd.DataFrame([[1, 2.0, 3.0], [2, 3.0, 4.0]], columns=["a", "b", "c"])
@@ -87,6 +96,33 @@ class TestArrowTable:
         assert bst2.feature_names == ["A", "B", "C"]
         assert bst2.feature_types == ["int", "float", "int"]
 
+        for invalid in [
+            table.rename_columns(["x", "y", "z"]),
+            table.select(["C", "B", "A"]),
+        ]:
+            with pytest.raises(ValueError, match="feature_names mismatch"):
+                bst2.inplace_predict(invalid)
+            np.testing.assert_allclose(
+                bst2.inplace_predict(invalid, validate_features=False),
+                bst2.inplace_predict(invalid.to_pandas().to_numpy()),
+            )
+
+    @pytest.mark.parametrize("DMatrixT", [xgb.DMatrix, xgb.QuantileDMatrix])
+    def test_arrow_unsupported_dtype(self, DMatrixT):
+        table = pa.table({"a": [1.0, 2.0], "b": ["x", "y"], "c": [1, 2]})
+        with pytest.raises(ValueError, match="Invalid columns:b: string$"):
+            DMatrixT(table)
+
+        table = pa.table({"a": pa.array([1, 2], pa.date32())})
+        with pytest.raises(ValueError, match="Invalid columns:a: date32"):
+            DMatrixT(table)
+
+        table = pa.table({"a": pa.array([1, 2]).dictionary_encode()})
+        with pytest.raises(
+            ValueError, match="Invalid columns:a: dictionary<values=int64"
+        ):
+            DMatrixT(table, enable_categorical=True)
+
     def test_arrow_survival(self):
         data = os.path.join(tm.data_dir(__file__), "veterans_lung_cancer.csv")
         table = pc.read_csv(data)
@@ -101,18 +137,3 @@ class TestArrowTable:
         y_np_low = dtrain.get_float_info("label_lower_bound")
         np.testing.assert_equal(y_np_up, y_upper_bound.to_pandas().values)
         np.testing.assert_equal(y_np_low, y_lower_bound.to_pandas().values)
-
-
-@pytest.mark.skipif(tm.is_windows(), reason="Rabit does not run on windows")
-class TestArrowTableColumnSplit:
-    def test_arrow_table(self):
-        def verify_arrow_table():
-            df = pd.DataFrame(
-                [[0, 1, 2.0, 3.0], [1, 2, 3.0, 4.0]], columns=["a", "b", "c", "d"]
-            )
-            table = pa.Table.from_pandas(df)
-            dm = xgb.DMatrix(table, data_split_mode=DataSplitMode.COL)
-            assert dm.num_row() == 2
-            assert dm.num_col() == 4 * xgb.collective.get_world_size()
-
-        tm.run_with_rabit(world_size=3, test_fn=verify_arrow_table)

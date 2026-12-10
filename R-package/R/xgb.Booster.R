@@ -115,8 +115,8 @@ xgb.get.handle <- function(object) {
 #' @param predcontrib Whether to return feature contributions to individual predictions (see Details).
 #' @param approxcontrib Whether to use a fast approximation for feature contributions (see Details).
 #' @param predinteraction Whether to return contributions of feature interactions to individual predictions (see Details).
-#' @param training Whether the prediction result is used for training. For dart booster,
-#'   training predicting will perform dropout.
+#' @param training Whether the prediction result is used for training. When enabled,
+#'   XGBoost uses the training prediction path instead of inplace prediction.
 #' @param iterationrange Sequence of rounds/iterations from the model to use for prediction, specified by passing
 #'   a two-dimensional vector with the start and end numbers in the sequence (same format as R's `seq` - i.e.
 #'   base-1 indexing, and inclusive of both ends).
@@ -191,6 +191,7 @@ xgb.get.handle <- function(object) {
 #' of the model and the current prediction (where the hessian weights are used to compute the expectations).
 #' Setting `approxcontrib = TRUE` approximates these values following the idea explained
 #' in \url{http://blog.datadive.net/interpreting-random-forests/}.
+#' Combining `approxcontrib = TRUE` with `predinteraction = TRUE` is deprecated and raises an error.
 #'
 #' With `predinteraction = TRUE`, SHAP values of contributions of interaction of each pair of features
 #' are computed. Note that this operation might be rather expensive in terms of compute and memory.
@@ -383,7 +384,7 @@ predict.xgb.Booster <- function(object, newdata, missing = NA, outputmargin = FA
     inplace_predict_supported <- !predcontrib && !predinteraction && !predleaf
     if (inplace_predict_supported) {
       booster_type <- xgb.booster_type(object)
-      if (booster_type == "gblinear" || (booster_type == "dart" && training)) {
+      if (booster_type == "gblinear" || training) {
         inplace_predict_supported <- FALSE
       }
     }
@@ -855,9 +856,9 @@ xgb.config <- function(object) {
     }
   })
   handle <- xgb.get.handle(object)
-  for (i in seq_along(p)) {
-    .Call(XGBoosterSetParam_R, handle, names(p[i]), p[[i]])
-  }
+  params <- Map(function(name, value) unname(list(name, value)), names(p), p)
+  config <- jsonlite::toJSON(list(params = unname(params)), auto_unbox = TRUE)
+  .Call(XGBoosterSetParams_R, handle, config)
   return(object)
 }
 

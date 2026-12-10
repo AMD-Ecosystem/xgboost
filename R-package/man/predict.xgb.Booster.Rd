@@ -69,8 +69,8 @@ instead of probabilities.}
 
 \item{predinteraction}{Whether to return contributions of feature interactions to individual predictions (see Details).}
 
-\item{training}{Whether the prediction result is used for training. For dart booster,
-training predicting will perform dropout.}
+\item{training}{Whether the prediction result is used for training. When enabled,
+XGBoost uses the training prediction path instead of inplace prediction.}
 
 \item{iterationrange}{Sequence of rounds/iterations from the model to use for prediction, specified by passing
 a two-dimensional vector with the start and end numbers in the sequence (same format as R's \code{seq} - i.e.
@@ -200,6 +200,7 @@ values (Lundberg 2017) that sum to the difference between the expected output
 of the model and the current prediction (where the hessian weights are used to compute the expectations).
 Setting \code{approxcontrib = TRUE} approximates these values following the idea explained
 in \url{http://blog.datadive.net/interpreting-random-forests/}.
+Combining \code{approxcontrib = TRUE} with \code{predinteraction = TRUE} is deprecated and raises an error.
 
 With \code{predinteraction = TRUE}, SHAP values of contributions of interaction of each pair of features
 are computed. Note that this operation might be rather expensive in terms of compute and memory.

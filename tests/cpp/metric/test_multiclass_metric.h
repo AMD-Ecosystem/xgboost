@@ -1,5 +1,10 @@
 // Copyright by Contributors
+#ifndef TESTS_CPP_METRIC_TEST_MULTICLASS_METRIC_H_
+#define TESTS_CPP_METRIC_TEST_MULTICLASS_METRIC_H_
+
 #include <xgboost/metric.h>
+
+#include <cmath>
 #include <string>
 
 #include "../helpers.h"
@@ -13,7 +18,7 @@ inline void CheckDeterministicMetricMultiClass(StringView name, int32_t device) 
 
   HostDeviceVector<float> predts;
   auto p_fmat = EmptyDMatrix();
-  MetaInfo& info = p_fmat->Info();
+  MetaInfo &info = p_fmat->Info();
   auto &h_predts = predts.HostVector();
 
   SimpleLCG lcg;
@@ -44,46 +49,54 @@ inline void CheckDeterministicMetricMultiClass(StringView name, int32_t device) 
   }
 }
 
-inline void TestMultiClassError(DataSplitMode data_split_mode, DeviceOrd device) {
+inline void TestMultiClassError(DeviceOrd device) {
   auto ctx = MakeCUDACtx(device.ordinal);
-  xgboost::Metric * metric = xgboost::Metric::Create("merror", &ctx);
+  xgboost::Metric *metric = xgboost::Metric::Create("merror", &ctx);
   metric->Configure({});
   ASSERT_STREQ(metric->Name(), "merror");
-  EXPECT_ANY_THROW(GetMetricEval(metric, {0}, {0, 0}, {}, {}, data_split_mode));
-  EXPECT_NEAR(GetMetricEval(
-      metric, {1, 0, 0, 0, 1, 0, 0, 0, 1}, {0, 1, 2}, {}, {}, data_split_mode), 0, 1e-10);
-  EXPECT_NEAR(GetMetricEval(metric,
-                            {0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f},
-                            {0, 1, 2}, {}, {}, data_split_mode),
+  EXPECT_ANY_THROW(GetMetricEval(metric, {0}, {0, 0}, {}, {}));
+  EXPECT_NEAR(GetMetricEval(metric, {1, 0, 0, 0, 1, 0, 0, 0, 1}, {0, 1, 2}, {}, {}), 0, 1e-10);
+  EXPECT_NEAR(GetMetricEval(metric, {0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f},
+                            {0, 1, 2}, {}, {}),
               0.666f, 0.001f);
+  EXPECT_NEAR(GetMetricEval(metric, {0.9f, 0.1f, 0.8f, 0.2f}, {0, 1}, {1, 3}, {}), 0.75f, 1e-6);
+  EXPECT_THROW(GetMetricEval(metric, {0.9f, 0.1f}, {-1}, {}, {}), dmlc::Error);
+  EXPECT_THROW(GetMetricEval(metric, {0.9f, 0.1f}, {2}, {}, {}), dmlc::Error);
+  EXPECT_NEAR(GetMetricEval(metric, {0.9f, 0.1f}, {0}, {}, {}), 0.0f, 1e-6);
   delete metric;
 }
 
-inline void VerifyMultiClassError(DataSplitMode data_split_mode, DeviceOrd device) {
-  TestMultiClassError(data_split_mode, device);
+inline void VerifyMultiClassError(DeviceOrd device) {
+  TestMultiClassError(device);
   CheckDeterministicMetricMultiClass(StringView{"merror"}, device.ordinal);
 }
 
-inline void TestMultiClassLogLoss(DataSplitMode data_split_mode, DeviceOrd device) {
+inline void TestMultiClassLogLoss(DeviceOrd device) {
   auto ctx = MakeCUDACtx(device.ordinal);
-  xgboost::Metric * metric = xgboost::Metric::Create("mlogloss", &ctx);
+  xgboost::Metric *metric = xgboost::Metric::Create("mlogloss", &ctx);
   metric->Configure({});
   ASSERT_STREQ(metric->Name(), "mlogloss");
-  EXPECT_ANY_THROW(GetMetricEval(metric, {0}, {0, 0}, {}, {}, data_split_mode));
-  EXPECT_NEAR(GetMetricEval(
-    metric, {1, 0, 0, 0, 1, 0, 0, 0, 1}, {0, 1, 2}, {}, {}, data_split_mode), 0, 1e-10);
-  EXPECT_NEAR(GetMetricEval(metric,
-                            {0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f},
-                            {0, 1, 2}, {}, {}, data_split_mode),
+  EXPECT_ANY_THROW(GetMetricEval(metric, {0}, {0, 0}, {}, {}));
+  EXPECT_NEAR(GetMetricEval(metric, {1, 0, 0, 0, 1, 0, 0, 0, 1}, {0, 1, 2}, {}, {}), 0, 1e-10);
+  EXPECT_NEAR(GetMetricEval(metric, {0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f},
+                            {0, 1, 2}, {}, {}),
               2.302f, 0.001f);
 
+  EXPECT_NEAR(GetMetricEval(metric, {0.8f, 0.2f, 0.6f, 0.4f}, {0, 1}, {1, 3}, {}),
+              (-std::log(0.8) - 3.0 * std::log(0.4)) / 4.0, 1e-6);
+  EXPECT_NEAR(GetMetricEval(metric, {0, 1}, {0}, {}, {}), -std::log(1e-16), 1e-5);
+  EXPECT_THROW(GetMetricEval(metric, {0.9f, 0.1f}, {-1}, {}, {}), dmlc::Error);
+  EXPECT_THROW(GetMetricEval(metric, {0.9f, 0.1f}, {2}, {}, {}), dmlc::Error);
+  EXPECT_NEAR(GetMetricEval(metric, {1, 0}, {0}, {}, {}), 0.0f, 1e-6);
   delete metric;
 }
 
-inline void VerifyMultiClassLogLoss(DataSplitMode data_split_mode, DeviceOrd device) {
-  TestMultiClassLogLoss(data_split_mode, device);
+inline void VerifyMultiClassLogLoss(DeviceOrd device) {
+  TestMultiClassLogLoss(device);
   CheckDeterministicMetricMultiClass(StringView{"mlogloss"}, device.ordinal);
 }
 
 }  // namespace metric
 }  // namespace xgboost
+
+#endif  // TESTS_CPP_METRIC_TEST_MULTICLASS_METRIC_H_

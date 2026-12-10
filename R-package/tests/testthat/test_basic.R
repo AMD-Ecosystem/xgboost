@@ -409,7 +409,7 @@ test_that("xgb.cv invalid inputs", {
 
   expect_error(
     cv <- xgb.cv(
-      data = xgb.QuantileDMatrix(x_df, label = y),
+      data = xgb.QuantileDMatrix(x_df, label = y, nthread = n_threads),
       nfold = 5,
       nrounds = 2,
       params = xgb.params(
@@ -421,7 +421,7 @@ test_that("xgb.cv invalid inputs", {
   )
   expect_error(
     cv <- xgb.cv(
-      data = xgb.DMatrix(x_df, label = y),
+      data = xgb.DMatrix(x_df, label = y, nthread = n_threads),
       nfold = 5,
       nrounds = 2,
       params = xgb.params(
@@ -464,6 +464,10 @@ test_that("xgb.cv works with stratified folds", {
   )
   # Stratified folds should result in a different evaluation logs
   expect_true(all(cv$evaluation_log[, test_logloss_mean] != cv2$evaluation_log[, test_logloss_mean]))
+  for (label in unique(train$label)) {
+    counts <- vapply(cv2$folds, function(idx) sum(train$label[idx] == label), integer(1))
+    expect_lte(diff(range(counts)), 1L)
+  }
 })
 
 test_that("train and predict with non-strict classes", {
@@ -986,6 +990,7 @@ test_that("Seed in params override PRNG from R", {
       max_depth = 3L,
       subsample = 0.1,
       colsample_bytree = 0.1,
+      nthread = n_threads,
       seed = 111L
     ),
     nrounds = 3L
@@ -1002,6 +1007,7 @@ test_that("Seed in params override PRNG from R", {
       max_depth = 3L,
       subsample = 0.1,
       colsample_bytree = 0.1,
+      nthread = n_threads,
       seed = 111L
     ),
     nrounds = 3L
@@ -1023,6 +1029,7 @@ test_that("Seed in params override PRNG from R", {
       max_depth = 3L,
       subsample = 0.1,
       colsample_bytree = 0.1,
+      nthread = n_threads,
       seed = 222L
     ),
     nrounds = 3L
@@ -1067,6 +1074,14 @@ test_that("xgb.cv works for AFT", {
   # this works without any issue
   expect_no_warning(
     xgb.cv(params = params, data = dtrain, nround = 5L, nfold = 4L, verbose = FALSE)
+  )
+})
+
+test_that("xgb.cv errors when there are fewer rows than folds", {
+  dtrain <- xgb.DMatrix(matrix(c(1, 2, 3, 4, 5, 6), nrow = 3), label = c(0, 1, 0), nthread = n_threads)
+  expect_error(
+    xgb.cv(params = xgb.params(nthread = n_threads), data = dtrain, nrounds = 1L, nfold = 5L),
+    "fewer rows than folds"
   )
 })
 
@@ -1137,7 +1152,7 @@ test_that("Row names are preserved in outputs", {
 
 test_that("xgb.train works with nrounds=0 (serialization, continuation, callbacks)", {
   # Reuse global data variable 'train' defined at the top of test_basic.R
-  dtrain <- xgb.DMatrix(train$data, label = train$label)
+  dtrain <- xgb.DMatrix(train$data, label = train$label, nthread = 1)
   watchlist <- list(train = dtrain)
 
   # --- Case 1: Basic check & Serialization symmetry ---

@@ -1,4 +1,5 @@
 # pylint: disable=too-many-arguments, too-many-locals, fixme, too-many-lines
+# pylint: disable=duplicate-code
 """Scikit-Learn Wrapper interface for XGBoost."""
 
 import collections
@@ -7,6 +8,7 @@ import json
 import os
 import warnings
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import AbstractContextManager, nullcontext
 from inspect import signature
 from typing import (
     Any,
@@ -22,11 +24,13 @@ from typing import (
     TypeVar,
     Union,
     cast,
+    runtime_checkable,
 )
 
 import numpy as np
-from scipy.special import softmax
+from scipy.special import expit, softmax
 
+from ._c_api import _parse_version, _py_version
 from ._data_utils import Categories
 from ._typing import (
     ArrayLike,
@@ -37,31 +41,18 @@ from ._typing import (
     ModelIn,
 )
 from .callback import TrainingCallback
-
-# Do not use class names on scikit-learn directly.  Re-define the classes on
-# .compat to guarantee the behavior without scikit-learn
-from .compat import (
-    SKLEARN_INSTALLED,
-    XGBClassifierBase,
-    XGBModelBase,
-    XGBRegressorBase,
-    _sklearn_Tags,
-    _sklearn_version,
-    import_cupy,
-    is_dataframe,
-)
+from .compat import import_cupy, is_dataframe
 from .config import config_context
 from .core import (
     Booster,
+    CustomObj,
     DMatrix,
     Metric,
-    PlainObj,
     QuantileDMatrix,
     XGBoostError,
+    _configure_metrics,
     _deprecate_positional_args,
     _parse_eval_str,
-    _parse_version,
-    _py_version,
 )
 from .data import (
     CAT_T,
@@ -73,6 +64,38 @@ from .data import (
 )
 from .training import train
 
+# Keep the estimator module importable when scikit-learn is unavailable.
+try:
+    from sklearn import __version__ as _sklearn_version
+    from sklearn.base import BaseEstimator as XGBModelBase
+    from sklearn.base import ClassifierMixin as XGBClassifierBase
+    from sklearn.base import RegressorMixin as XGBRegressorBase
+
+    # sklearn.utils Tags types can be imported unconditionally once
+    # xgboost's minimum scikit-learn version is 1.6 or higher
+    try:
+        from sklearn.utils import Tags as _sklearn_Tags
+    except ImportError:
+        _sklearn_Tags = object
+
+    SKLEARN_INSTALLED = True
+
+except ImportError:
+
+    class XGBModelBase:  # type: ignore[no-redef]
+        """Dummy class for sklearn.base.BaseEstimator."""
+
+    class XGBClassifierBase:  # type: ignore[no-redef]
+        """Dummy class for sklearn.base.ClassifierMixin."""
+
+    class XGBRegressorBase:  # type: ignore[no-redef]
+        """Dummy class for sklearn.base.RegressorMixin."""
+
+    _sklearn_Tags = object
+    _sklearn_version = object
+
+    SKLEARN_INSTALLED = False
+
 
 class XGBRankerMixIn:
     """MixIn for ranking, defines the _estimator_type usually defined in scikit-learn
@@ -81,6 +104,48 @@ class XGBRankerMixIn:
     """
 
     _estimator_type = "ranker"
+
+
+class XGBClassifierMixIn(XGBClassifierBase):
+    """Metadata shared by the single-node and Dask classifier estimators."""
+
+    n_classes_: int
+
+    def _more_tags(self) -> Dict[str, bool]:
+        tags = super()._more_tags()
+        tags["multilabel"] = True
+        return tags
+
+    def __sklearn_tags__(self) -> _sklearn_Tags:
+        tags = super().__sklearn_tags__()
+        tags_dict = self._more_tags()
+        tags.classifier_tags.multi_label = tags_dict["multilabel"]
+        return tags
+
+    @property
+    def classes_(self) -> np.ndarray:
+        """Classes represented by this estimator."""
+        from sklearn.utils.validation import check_is_fitted
+
+        check_is_fitted(self, "n_classes_")
+        return np.arange(self.n_classes_)
+
+
+class XGBRegressorMixIn(XGBRegressorBase):
+    """Metadata shared by the single-node and Dask regressor estimators."""
+
+    def _more_tags(self) -> Dict[str, bool]:
+        tags = super()._more_tags()
+        tags["multioutput"] = True
+        tags["multioutput_only"] = False
+        return tags
+
+    def __sklearn_tags__(self) -> _sklearn_Tags:
+        tags = super().__sklearn_tags__()
+        tags_dict = self._more_tags()
+        tags.target_tags.multi_output = tags_dict["multioutput"]
+        tags.target_tags.single_output = not tags_dict["multioutput_only"]
+        return tags
 
 
 def _check_rf_callback(
@@ -94,11 +159,26 @@ def _check_rf_callback(
         )
 
 
+def _warn_rf_deprecated(name: str) -> None:
+    """Emit the deprecation warning for the random forest estimators."""
+    warnings.warn(
+        f"`{name}` is deprecated and will be removed in a future release. The"
+        " estimator is a thin wrapper over the boosting interface and does not"
+        " implement a conventional random forest; features like early stopping are"
+        " unsupported. Set `num_parallel_tree` along with `n_estimators=1` on the"
+        " corresponding boosting estimator instead, or use a dedicated random forest"
+        " implementation like those in `sklearn.ensemble`.",
+        FutureWarning,
+        stacklevel=3,
+    )
+
+
 def _can_use_qdm(tree_method: Optional[str], device: Optional[str]) -> bool:
     not_sycl = (device is None) or (not device.startswith("sycl"))
     return tree_method in ("hist", None, "auto") and not_sycl
 
 
+@runtime_checkable
 class _SklObjWProto(Protocol):
     def __call__(
         self,
@@ -109,19 +189,17 @@ class _SklObjWProto(Protocol):
 
 
 _SklObjProto = Callable[[ArrayLike, ArrayLike], Tuple[np.ndarray, np.ndarray]]
-SklObjective = Optional[Union[str, _SklObjWProto, _SklObjProto]]
+SklObjectiveCallable = Union[_SklObjWProto, _SklObjProto]
+SklObjective = Optional[Union[str, SklObjectiveCallable]]
 
 
-def _objective_decorator(func: Union[_SklObjWProto, _SklObjProto]) -> PlainObj:
-    """Decorate an objective function
-
-    Converts an objective function using the typical sklearn metrics
-    signature so that it is usable with ``xgboost.training.train``
+def _objective_decorator(func: SklObjectiveCallable) -> CustomObj:
+    """Decorate a custom objective.
 
     Parameters
     ----------
     func:
-        Expects a callable with signature ``func(y_true, y_pred)``:
+        A callable with signature ``func(y_true, y_pred)``:
 
         y_true: array_like of shape [n_samples]
             The target values
@@ -133,14 +211,14 @@ def _objective_decorator(func: Union[_SklObjWProto, _SklObjProto]) -> PlainObj:
     Returns
     -------
     new_func:
-        The new objective function as expected by ``xgboost.training.train``.
-        The signature is ``new_func(preds, dmatrix)``:
+        A function with the signature ``new_func(preds, dmatrix)``:
 
         preds: array_like, shape [n_samples]
             The predicted values
         dmatrix: ``DMatrix``
             The training set from which the labels will be extracted using
             ``dmatrix.get_label()``
+
     """
 
     parameters = signature(func).parameters
@@ -166,7 +244,9 @@ def _objective_decorator(func: Union[_SklObjWProto, _SklObjProto]) -> PlainObj:
     return inner
 
 
-def _metric_decorator(func: Callable) -> Metric:
+def _metric_decorator(
+    func: Callable,
+) -> Callable[[np.ndarray, DMatrix], Tuple[str, float]]:
     """Decorate a metric function from sklearn.
 
     Converts an metric function that uses the typical sklearn metric signature so that
@@ -184,7 +264,9 @@ def _metric_decorator(func: Callable) -> Metric:
     return inner
 
 
-def ltr_metric_decorator(func: Callable, n_jobs: Optional[int]) -> Metric:
+def ltr_metric_decorator(
+    func: Callable, n_jobs: Optional[int]
+) -> Callable[[np.ndarray, DMatrix], Tuple[str, float]]:
     """Decorate a learning to rank metric."""
 
     def inner(y_score: np.ndarray, dmatrix: DMatrix) -> Tuple[str, float]:
@@ -196,7 +278,7 @@ def ltr_metric_decorator(func: Callable, n_jobs: Optional[int]) -> Metric:
             )
         scores = np.empty(group_ptr.size - 1)
         futures = []
-        weight = dmatrix.get_group()
+        weight = dmatrix.get_weight()
         no_weight = weight.size == 0
 
         def task(i: int) -> float:
@@ -210,7 +292,7 @@ def ltr_metric_decorator(func: Callable, n_jobs: Optional[int]) -> Metric:
                 return 1.0
             return func(gy, gp)
 
-        workers = n_jobs if n_jobs is not None else os.cpu_count()
+        workers = n_jobs if n_jobs is not None and n_jobs > 0 else os.cpu_count()
         with ThreadPoolExecutor(max_workers=workers) as executor:
             for i in range(1, group_ptr.size):
                 f = executor.submit(task, i)
@@ -264,7 +346,7 @@ __model_doc = f"""
     objective : {SklObjective}
 
         Specify the learning task and the corresponding learning objective or a custom
-        objective function to be used.
+        objective to be used.
 
         For custom objective, see :doc:`/tutorials/custom_metric_obj` and
         :ref:`custom-obj-metric` for more information, along with the end note for
@@ -273,6 +355,10 @@ __model_doc = f"""
     booster: {Optional[str]}
 
         Specify which booster to use: ``gbtree``, ``gblinear`` or ``dart``.
+
+        .. deprecated:: 3.3.0
+
+            ``gblinear`` is deprecated and support will be removed in a future release.
 
     tree_method : {Optional[str]}
 
@@ -449,9 +535,21 @@ __model_doc = f"""
         .. versionadded:: 1.6.0
 
         Metric used for monitoring the training result and early stopping.  It can be a
-        string or list of strings as names of predefined metric in XGBoost (See
-        :doc:`/parameter`), one of the metrics in :py:mod:`sklearn.metrics`, or any
-        other user defined metric that looks like `sklearn.metrics`.
+        string naming a predefined metric in XGBoost (See :doc:`/parameter`), one of
+        the metrics in :py:mod:`sklearn.metrics`, any other user defined metric that
+        looks like `sklearn.metrics`, or a list containing strings and callables.
+        Predefined metrics are evaluated first, followed by callable metrics in their
+        supplied order. Each callable's ``__name__`` is used as its metric name;
+        callable names must be distinct from one another and from the names emitted
+        by predefined metrics, including the default metric. Duplicate callable names
+        and exact matches with predefined metric strings are rejected before training.
+        Other name collisions are rejected on the first evaluation. Set
+        ``disable_default_eval_metric=True`` when a custom metric uses the default
+        metric's name.
+
+        .. versionchanged:: 3.5.0
+
+            Lists can contain multiple callable metrics.
 
         If custom objective is also provided, then custom metric should implement the
         corresponding reverse link function.
@@ -497,8 +595,9 @@ __model_doc = f"""
           callback function :py:class:`xgboost.callback.EarlyStopping`.
 
         - If there's more than one item in **eval_set**, the last entry will be used for
-          early stopping.  If there's more than one metric in **eval_metric**, the last
-          metric will be used for early stopping.
+          early stopping. If there's more than one metric in **eval_metric**, the last
+          evaluated metric will be used for early stopping. When callables are present,
+          this is the last callable metric.
 
     callbacks : {Optional[List[TrainingCallback]]}
 
@@ -595,10 +694,12 @@ def xgboost_model_doc(
         return __doc[item]
 
     def adddoc(cls: TDoc) -> TDoc:
-        doc = ["""
+        doc = [
+            """
 Parameters
 ----------
-"""]
+"""
+        ]
         if extra_parameters:
             doc.append(extra_parameters)
         doc.extend([get_doc(i) for i in items])
@@ -836,7 +937,7 @@ class XGBModel(XGBModelBase):
         importance_type: Optional[str] = None,
         device: Optional[str] = None,
         validate_parameters: Optional[bool] = None,
-        enable_categorical: bool = False,
+        enable_categorical: bool = True,
         feature_types: Optional[FeatureTypes] = None,
         feature_weights: Optional[ArrayLike] = None,
         max_cat_to_onehot: Optional[int] = None,
@@ -931,6 +1032,7 @@ class XGBModel(XGBModelBase):
         tags.input_tags.allow_nan = tags_dict["allow_nan"]
         tags.input_tags.sparse = tags_dict["sparse"]
         tags.input_tags.categorical = tags_dict["categorical"]
+        tags.input_tags.string = tags_dict["string"]
         return tags
 
     def __sklearn_tags__(self) -> _sklearn_Tags:
@@ -1034,8 +1136,15 @@ class XGBModel(XGBModelBase):
                 self.kwargs[key] = value
 
         if self.__sklearn_is_fitted__():
-            parameters = self.get_xgb_params()
-            self.get_booster().set_param(parameters)
+            # Configure the evaluation metrics and the feature constraints the same
+            # way as `fit`.
+            _, _, parameters = self._configure_fit(None, self.get_xgb_params())
+            booster = self.get_booster()
+            booster.set_param(
+                booster._configure_constraints(  # pylint: disable=protected-access
+                    _configure_metrics(parameters)
+                )
+            )
 
         return self
 
@@ -1062,7 +1171,8 @@ class XGBModel(XGBModelBase):
         if callable(getattr(cp.__class__.__bases__[0], "get_params", None)):
             cp.__class__ = cp.__class__.__bases__[0]
         # Otherwise, skip it and assume the next class will have it.
-        # This is here primarily for cases where the first class in MRO is a scikit-learn mixin.
+        # This is primarily for cases where the first class in MRO is a
+        # scikit-learn mixin.
         else:
             cp.__class__ = cp.__class__.__bases__[1]
         params.update(cp.__class__.get_params(cp, deep))
@@ -1079,6 +1189,13 @@ class XGBModel(XGBModelBase):
             )
 
         return params
+
+    def _verbosity_context(self) -> AbstractContextManager[None]:
+        # set_config skips a None verbosity, so the context would only save and
+        # restore the global config.
+        if self.verbosity is None:
+            return nullcontext()
+        return config_context(verbosity=self.verbosity)
 
     def get_xgb_params(self) -> Dict[str, Any]:
         """Get xgboost specific parameters."""
@@ -1116,13 +1233,15 @@ class XGBModel(XGBModelBase):
         self.get_booster().save_model(fname)
         self.get_booster().set_attr(scikit_learn=None)
 
-    save_model.__doc__ = f"""{Booster.save_model.__doc__}"""
+    if Booster.save_model.__doc__ is not None:
+        save_model.__doc__ = f"""{Booster.save_model.__doc__}"""
 
     def load_model(self, fname: ModelIn) -> None:
         # pylint: disable=attribute-defined-outside-init
         if not self.__sklearn_is_fitted__():
-            self._Booster = Booster({"n_jobs": self.n_jobs})
-        self.get_booster().load_model(fname)
+            self._Booster = Booster({"n_jobs": self.n_jobs}, model_file=fname)
+        else:
+            self.get_booster().load_model(fname)
 
         meta_str = self.get_booster().attr("scikit_learn")
         if meta_str is not None:
@@ -1138,7 +1257,8 @@ class XGBModel(XGBModelBase):
         config = json.loads(self.get_booster().save_config())
         self._load_model_attributes(config)
 
-    load_model.__doc__ = f"""{Booster.load_model.__doc__}"""
+    if Booster.load_model.__doc__ is not None:
+        load_model.__doc__ = f"""{Booster.load_model.__doc__}"""
 
     def _load_model_attributes(self, config: dict) -> None:
         """Load model attributes without hyper-parameters."""
@@ -1166,12 +1286,10 @@ class XGBModel(XGBModelBase):
         self,
         booster: Optional[Union[Booster, "XGBModel", str]],
         params: Dict[str, Any],
-        feature_weights: Optional[ArrayLike],
     ) -> Tuple[
         Optional[Union[Booster, str, "XGBModel"]],
         Optional[Metric],
         Dict[str, Any],
-        Optional[ArrayLike],
     ]:
         """Configure parameters for :py:meth:`fit`."""
         if isinstance(booster, XGBModel):
@@ -1179,24 +1297,12 @@ class XGBModel(XGBModelBase):
         else:
             model = booster
 
-        def _deprecated(parameter: str) -> None:
-            warnings.warn(
-                f"`{parameter}` in `fit` method is deprecated for better compatibility "
-                f"with scikit-learn, use `{parameter}` in constructor or`set_params` "
-                "instead.",
-                UserWarning,
-            )
-
-        def _duplicated(parameter: str) -> None:
-            raise ValueError(
-                f"2 different `{parameter}` are provided.  Use the one in constructor "
-                "or `set_params` instead."
-            )
-
         # - configure callable evaluation metric
         metric: Optional[Metric] = None
 
-        def custom_metric(m: Callable) -> Metric:
+        def custom_metric(
+            m: Callable,
+        ) -> Callable[[np.ndarray, DMatrix], Tuple[str, float]]:
             if self._get_type() == "ranker":
                 wrapped = ltr_metric_decorator(m, self.n_jobs)
             else:
@@ -1218,37 +1324,34 @@ class XGBModel(XGBModelBase):
                     invalid_type(self.eval_metric)
                 # Could be a list of strings or callables
                 builtin_metrics: List[str] = []
+                custom_metrics: List[
+                    Callable[[np.ndarray, DMatrix], Tuple[str, float]]
+                ] = []
                 for m in self.eval_metric:
                     if callable(m):
-                        if metric is not None:
-                            raise NotImplementedError(
-                                "Using multiple custom metrics is not yet supported."
-                            )
-                        metric = custom_metric(m)
+                        custom_metrics.append(custom_metric(m))
                     elif isinstance(m, str):
                         builtin_metrics.append(m)
                     else:
                         invalid_type(m)
+                callable_names = [m.__name__ for m in self.eval_metric if callable(m)]
+                if len(callable_names) != len(set(callable_names)) or set(
+                    callable_names
+                ).intersection(builtin_metrics):
+                    raise ValueError("Metric names must be distinct.")
+                params.pop("eval_metric", None)
                 if builtin_metrics:
                     params.update({"eval_metric": builtin_metrics})
+                if custom_metrics:
 
-        if feature_weights is not None:
-            _deprecated("feature_weights")
-        if feature_weights is not None and self.feature_weights is not None:
-            _duplicated("feature_weights")
-        feature_weights = (
-            self.feature_weights
-            if self.feature_weights is not None
-            else feature_weights
-        )
+                    def composite_metric(
+                        y_score: np.ndarray, dmatrix: DMatrix
+                    ) -> List[Tuple[str, float]]:
+                        return [m(y_score, dmatrix) for m in custom_metrics]
 
-        tree_method = params.get("tree_method", None)
-        if self.enable_categorical and tree_method == "exact":
-            raise ValueError(
-                "Experimental support for categorical data is not implemented for"
-                " current tree method yet."
-            )
-        return model, metric, params, feature_weights
+                    metric = composite_metric
+
+        return model, metric, params
 
     def _create_dmatrix(self, ref: Optional[DMatrix], **kwargs: Any) -> DMatrix:
         # Use `QuantileDMatrix` to save memory.
@@ -1262,8 +1365,13 @@ class XGBModel(XGBModelBase):
         return DMatrix(**kwargs, nthread=self.n_jobs)
 
     def _set_evaluation_result(self, evals_result: EvalsLog) -> None:
-        if evals_result:
-            self.evals_result_ = cast(Dict[str, Dict[str, List[float]]], evals_result)
+        # A refit starts from scratch, so a fit without an eval set must not keep the
+        # history of the previous one.
+        self.evals_result_ = (
+            cast(Dict[str, Dict[str, List[float]]], evals_result)
+            if evals_result
+            else None
+        )
 
     @_deprecate_positional_args
     def fit(
@@ -1278,7 +1386,6 @@ class XGBModel(XGBModelBase):
         xgb_model: Optional[Union[Booster, str, "XGBModel"]] = None,
         sample_weight_eval_set: Optional[Sequence[ArrayLike]] = None,
         base_margin_eval_set: Optional[Sequence[ArrayLike]] = None,
-        feature_weights: Optional[ArrayLike] = None,
     ) -> "XGBModel":
         # pylint: disable=attribute-defined-outside-init
         """Fit gradient boosting model.
@@ -1324,19 +1431,11 @@ class XGBModel(XGBModelBase):
         base_margin_eval_set :
             A list of the form [M_1, M_2, ..., M_n], where each M_i is an array like
             object storing base margin for the i-th validation set.
-        feature_weights :
-
-            .. deprecated:: 3.0.0
-
-            Use `feature_weights` in :py:meth:`__init__` or :py:meth:`set_params`
-            instead.
 
         """
-        with config_context(verbosity=self.verbosity):
+        with self._verbosity_context():
             params = self.get_xgb_params()
-            model, metric, params, feature_weights = self._configure_fit(
-                xgb_model, params, feature_weights
-            )
+            model, metric, params = self._configure_fit(xgb_model, params)
             model, feature_types = get_model_categories(X, model, self.feature_types)
 
             evals_result: EvalsLog = {}
@@ -1348,7 +1447,7 @@ class XGBModel(XGBModelBase):
                 qid=None,
                 sample_weight=sample_weight,
                 base_margin=base_margin,
-                feature_weights=feature_weights,
+                feature_weights=self.feature_weights,
                 eval_set=eval_set,
                 sample_weight_eval_set=sample_weight_eval_set,
                 base_margin_eval_set=base_margin_eval_set,
@@ -1360,7 +1459,7 @@ class XGBModel(XGBModelBase):
             )
 
             if callable(self.objective):
-                obj: Optional[PlainObj] = _objective_decorator(self.objective)
+                obj: Optional[CustomObj] = _objective_decorator(self.objective)
                 params["objective"] = "reg:squarederror"
             else:
                 obj = None
@@ -1389,11 +1488,12 @@ class XGBModel(XGBModelBase):
         self, iteration_range: Optional[IterationRange]
     ) -> IterationRange:
         if iteration_range is None or iteration_range[1] == 0:
-            # Use best_iteration if defined.
+            # Use best_iteration if defined, keeping the requested first iteration.
+            begin = 0 if iteration_range is None else iteration_range[0]
             try:
-                iteration_range = (0, self.best_iteration + 1)
+                iteration_range = (begin, self.best_iteration + 1)
             except AttributeError:
-                iteration_range = (0, 0)
+                iteration_range = (begin, 0)
         if self.booster == "gblinear":
             iteration_range = (0, 0)
         return iteration_range
@@ -1439,7 +1539,7 @@ class XGBModel(XGBModelBase):
         prediction
 
         """
-        with config_context(verbosity=self.verbosity):
+        with self._verbosity_context():
             iteration_range = self._get_iteration_range(iteration_range)
             if self._can_use_inplace_predict():
                 try:
@@ -1499,7 +1599,7 @@ class XGBModel(XGBModelBase):
             ``[0; 2**(self.max_depth+1))``, possibly with gaps in the numbering.
 
         """
-        with config_context(verbosity=self.verbosity):
+        with self._verbosity_context():
             iteration_range = self._get_iteration_range(iteration_range)
             test_dmatrix = DMatrix(
                 X,
@@ -1533,9 +1633,8 @@ class XGBModel(XGBModelBase):
         evals_result
 
         """
-        if getattr(self, "evals_result_", None) is not None:
-            evals_result = self.evals_result_
-        else:
+        evals_result = getattr(self, "evals_result_", None)
+        if evals_result is None:
             raise XGBoostError(
                 "No evaluation result, `eval_set` is not used during training."
             )
@@ -1673,11 +1772,7 @@ def _cls_predict_proba(n_classes: int, prediction: PredtT, vstack: Callable) -> 
     if len(prediction.shape) == 2 and prediction.shape[1] == n_classes:
         # multi-class
         return prediction
-    if (
-        len(prediction.shape) == 2
-        and n_classes == 2
-        and prediction.shape[1] >= n_classes
-    ):
+    if len(prediction.shape) == 2 and 2 == n_classes <= prediction.shape[1]:
         # multi-label
         return prediction
     # binary logistic function
@@ -1694,7 +1789,7 @@ def _cls_predict_proba(n_classes: int, prediction: PredtT, vstack: Callable) -> 
         Number of boosting rounds.
 """,
 )
-class XGBClassifier(XGBClassifierBase, XGBModel):
+class XGBClassifier(XGBClassifierMixIn, XGBModel):
     # pylint: disable=missing-docstring,too-many-instance-attributes
     @_deprecate_positional_args
     def __init__(
@@ -1704,17 +1799,6 @@ class XGBClassifier(XGBClassifierBase, XGBModel):
         **kwargs: Any,
     ) -> None:
         super().__init__(objective=objective, **kwargs)
-
-    def _more_tags(self) -> Dict[str, bool]:
-        tags = super()._more_tags()
-        tags["multilabel"] = True
-        return tags
-
-    def __sklearn_tags__(self) -> _sklearn_Tags:
-        tags = super().__sklearn_tags__()
-        tags_dict = self._more_tags()
-        tags.classifier_tags.multi_label = tags_dict["multilabel"]
-        return tags
 
     @_deprecate_positional_args
     def fit(
@@ -1729,10 +1813,9 @@ class XGBClassifier(XGBClassifierBase, XGBModel):
         xgb_model: Optional[Union[Booster, str, XGBModel]] = None,
         sample_weight_eval_set: Optional[Sequence[ArrayLike]] = None,
         base_margin_eval_set: Optional[Sequence[ArrayLike]] = None,
-        feature_weights: Optional[ArrayLike] = None,
     ) -> "XGBClassifier":
         # pylint: disable = attribute-defined-outside-init,too-many-statements
-        with config_context(verbosity=self.verbosity):
+        with self._verbosity_context():
             # We keep the n_classes_ as a simple member instead of loading it from
             # booster in a Python property. This way we can have efficient and
             # thread-safe prediction.
@@ -1742,18 +1825,24 @@ class XGBClassifier(XGBClassifierBase, XGBModel):
                 cp = import_cupy()
 
                 classes = cp.unique(y.values)
-                self.n_classes_ = len(classes)
-                expected_classes = cp.array(self.classes_)
+                expected_classes = cp.arange(len(classes))
             elif _is_cupy_alike(y):
                 cp = import_cupy()
 
                 classes = cp.unique(y)
-                self.n_classes_ = len(classes)
-                expected_classes = cp.array(self.classes_)
+                expected_classes = cp.arange(len(classes))
             else:
                 classes = np.unique(np.asarray(y))
-                self.n_classes_ = len(classes)
-                expected_classes = self.classes_
+                expected_classes = np.arange(len(classes))
+
+            n_classes = len(classes)
+            if self.__sklearn_is_fitted__() and self.n_classes_ != n_classes:
+                raise ValueError(
+                    "The number of classes in the new labels does not match the "
+                    f"number of classes in the fitted model: {self.n_classes_} "
+                    f"!= {n_classes}"
+                )
+            self.n_classes_ = n_classes
             if (
                 classes.shape != expected_classes.shape
                 or not (classes == expected_classes).all()
@@ -1766,7 +1855,7 @@ class XGBClassifier(XGBClassifierBase, XGBModel):
             params = self.get_xgb_params()
 
             if callable(self.objective):
-                obj: Optional[PlainObj] = _objective_decorator(self.objective)
+                obj: Optional[CustomObj] = _objective_decorator(self.objective)
                 # Use default value. Is it really not used ?
                 params["objective"] = "binary:logistic"
             else:
@@ -1778,9 +1867,7 @@ class XGBClassifier(XGBClassifierBase, XGBModel):
                     params["objective"] = "multi:softprob"
                 params["num_class"] = self.n_classes_
 
-            model, metric, params, feature_weights = self._configure_fit(
-                xgb_model, params, feature_weights
-            )
+            model, metric, params = self._configure_fit(xgb_model, params)
             model, feature_types = get_model_categories(X, model, self.feature_types)
 
             evals_result: EvalsLog = {}
@@ -1792,7 +1879,7 @@ class XGBClassifier(XGBClassifierBase, XGBModel):
                 qid=None,
                 sample_weight=sample_weight,
                 base_margin=base_margin,
-                feature_weights=feature_weights,
+                feature_weights=self.feature_weights,
                 eval_set=eval_set,
                 sample_weight_eval_set=sample_weight_eval_set,
                 base_margin_eval_set=base_margin_eval_set,
@@ -1823,10 +1910,10 @@ class XGBClassifier(XGBClassifierBase, XGBModel):
             self._set_evaluation_result(evals_result)
             return self
 
-    assert XGBModel.fit.__doc__ is not None
-    fit.__doc__ = XGBModel.fit.__doc__.replace(
-        "Fit gradient boosting model", "Fit gradient boosting classifier", 1
-    )
+    if XGBModel.fit.__doc__ is not None:
+        fit.__doc__ = XGBModel.fit.__doc__.replace(
+            "Fit gradient boosting model", "Fit gradient boosting classifier", 1
+        )
 
     @_deprecate_positional_args
     def predict(
@@ -1838,7 +1925,7 @@ class XGBClassifier(XGBClassifierBase, XGBModel):
         base_margin: Optional[ArrayLike] = None,
         iteration_range: Optional[IterationRange] = None,
     ) -> ArrayLike:
-        with config_context(verbosity=self.verbosity):
+        with self._verbosity_context():
             class_probs = super().predict(
                 X=X,
                 output_margin=output_margin,
@@ -1907,7 +1994,8 @@ class XGBClassifier(XGBClassifierBase, XGBModel):
         # softprob:        Do nothing, output is proba.
         # softmax:         Use softmax from scipy
         # binary:logistic: Expand the prob vector into 2-class matrix after predict.
-        # binary:logitraw: Unsupported by predict_proba()
+        # binary:logitraw: Apply the sigmoid to the raw margin, then expand the same
+        #                  way as binary:logistic.
         if self.objective == "multi:softmax":
             raw_predt = super().predict(
                 X=X,
@@ -1924,15 +2012,23 @@ class XGBClassifier(XGBClassifierBase, XGBModel):
             base_margin=base_margin,
             iteration_range=iteration_range,
         )
+        if self.objective == "binary:logitraw":
+            # `binary:logitraw` outputs the raw margin instead of a probability, so it
+            # needs to be transformed into a probability before it can be expanded into
+            # a 2-class matrix.
+            class_probs = expit(class_probs)
         return _cls_predict_proba(self.n_classes_, class_probs, np.vstack)
-
-    @property
-    def classes_(self) -> np.ndarray:
-        return np.arange(self.n_classes_)
 
 
 @xgboost_model_doc(
-    "scikit-learn API for XGBoost random forest classification.",
+    """scikit-learn API for XGBoost random forest classification.
+
+    .. deprecated:: 3.4.0
+
+        This estimator is deprecated and will be removed in a future release. See
+        :doc:`/tutorials/rf` for alternatives.
+
+    """,
     ["model", "objective"],
     extra_parameters="""
     n_estimators : Optional[int]
@@ -1951,6 +2047,7 @@ class XGBRFClassifier(XGBClassifier):
         reg_lambda: float = 1e-5,
         **kwargs: Any,
     ):
+        _warn_rf_deprecated("XGBRFClassifier")
         super().__init__(
             learning_rate=learning_rate,
             subsample=subsample,
@@ -1982,7 +2079,6 @@ class XGBRFClassifier(XGBClassifier):
         xgb_model: Optional[Union[Booster, str, XGBModel]] = None,
         sample_weight_eval_set: Optional[Sequence[ArrayLike]] = None,
         base_margin_eval_set: Optional[Sequence[ArrayLike]] = None,
-        feature_weights: Optional[ArrayLike] = None,
     ) -> "XGBRFClassifier":
         args = {k: v for k, v in locals().items() if k not in ("self", "__class__")}
         _check_rf_callback(self.early_stopping_rounds, self.callbacks)
@@ -1994,7 +2090,7 @@ class XGBRFClassifier(XGBClassifier):
     "Implementation of the scikit-learn API for XGBoost regression.",
     ["estimators", "model", "objective"],
 )
-class XGBRegressor(XGBRegressorBase, XGBModel):
+class XGBRegressor(XGBRegressorMixIn, XGBModel):
     # pylint: disable=missing-docstring
     @_deprecate_positional_args
     def __init__(
@@ -2002,22 +2098,16 @@ class XGBRegressor(XGBRegressorBase, XGBModel):
     ) -> None:
         super().__init__(objective=objective, **kwargs)
 
-    def _more_tags(self) -> Dict[str, bool]:
-        tags = super()._more_tags()
-        tags["multioutput"] = True
-        tags["multioutput_only"] = False
-        return tags
-
-    def __sklearn_tags__(self) -> _sklearn_Tags:
-        tags = super().__sklearn_tags__()
-        tags_dict = self._more_tags()
-        tags.target_tags.multi_output = tags_dict["multioutput"]
-        tags.target_tags.single_output = not tags_dict["multioutput_only"]
-        return tags
-
 
 @xgboost_model_doc(
-    "scikit-learn API for XGBoost random forest regression.",
+    """scikit-learn API for XGBoost random forest regression.
+
+    .. deprecated:: 3.4.0
+
+        This estimator is deprecated and will be removed in a future release. See
+        :doc:`/tutorials/rf` for alternatives.
+
+    """,
     ["model", "objective"],
     extra_parameters="""
     n_estimators : Optional[int]
@@ -2036,6 +2126,7 @@ class XGBRFRegressor(XGBRegressor):
         reg_lambda: float = 1e-5,
         **kwargs: Any,
     ) -> None:
+        _warn_rf_deprecated("XGBRFRegressor")
         super().__init__(
             learning_rate=learning_rate,
             subsample=subsample,
@@ -2067,7 +2158,6 @@ class XGBRFRegressor(XGBRegressor):
         xgb_model: Optional[Union[Booster, str, XGBModel]] = None,
         sample_weight_eval_set: Optional[Sequence[ArrayLike]] = None,
         base_margin_eval_set: Optional[Sequence[ArrayLike]] = None,
-        feature_weights: Optional[ArrayLike] = None,
     ) -> "XGBRFRegressor":
         args = {k: v for k, v in locals().items() if k not in ("self", "__class__")}
         _check_rf_callback(self.early_stopping_rounds, self.callbacks)
@@ -2175,11 +2265,10 @@ class XGBRanker(XGBRankerMixIn, XGBModel):
         eval_set: Optional[Sequence[Tuple[ArrayLike, ArrayLike]]] = None,
         eval_group: Optional[Sequence[ArrayLike]] = None,
         eval_qid: Optional[Sequence[ArrayLike]] = None,
-        verbose: Optional[Union[bool, int]] = False,
+        verbose: Optional[Union[bool, int]] = True,
         xgb_model: Optional[Union[Booster, str, XGBModel]] = None,
         sample_weight_eval_set: Optional[Sequence[ArrayLike]] = None,
         base_margin_eval_set: Optional[Sequence[ArrayLike]] = None,
-        feature_weights: Optional[ArrayLike] = None,
     ) -> "XGBRanker":
         # pylint: disable = attribute-defined-outside-init,arguments-differ
         """Fit gradient boosting ranker
@@ -2271,18 +2360,12 @@ class XGBRanker(XGBRankerMixIn, XGBModel):
         base_margin_eval_set :
             A list of the form [M_1, M_2, ..., M_n], where each M_i is an array like
             object storing base margin for the i-th validation set.
-        feature_weights :
-            Weight for each feature, defines the probability of each feature being
-            selected when colsample is being used.  All values must be greater than 0,
-            otherwise a `ValueError` is thrown.
 
         """
-        with config_context(verbosity=self.verbosity):
+        with self._verbosity_context():
             params = self.get_xgb_params()
 
-            model, metric, params, feature_weights = self._configure_fit(
-                xgb_model, params, feature_weights
-            )
+            model, metric, params = self._configure_fit(xgb_model, params)
             model, feature_types = get_model_categories(X, model, self.feature_types)
 
             evals_result: EvalsLog = {}
@@ -2294,7 +2377,7 @@ class XGBRanker(XGBRankerMixIn, XGBModel):
                 qid=qid,
                 sample_weight=sample_weight,
                 base_margin=base_margin,
-                feature_weights=feature_weights,
+                feature_weights=self.feature_weights,
                 eval_set=eval_set,
                 sample_weight_eval_set=sample_weight_eval_set,
                 base_margin_eval_set=base_margin_eval_set,
@@ -2366,10 +2449,14 @@ class XGBRanker(XGBRankerMixIn, XGBModel):
         Returns
         -------
         score :
-          The result of the first evaluation metric for the ranker.
+          The result of the last evaluated metric for the ranker.
 
         """
         X, qid = _get_qid(X, None)
+        if qid is None:
+            raise ValueError(
+                "The special column `qid` is required in `X` for ranking task."
+            )
         # fixme(jiamingy): base margin and group weight is not yet supported. We might
         # need to make extra special fields in the dataframe.
         Xyq = DMatrix(
@@ -2381,11 +2468,13 @@ class XGBRanker(XGBRankerMixIn, XGBModel):
             nthread=self.n_jobs,
             feature_types=self.feature_types,
         )
-        if callable(self.eval_metric):
-            metric = ltr_metric_decorator(self.eval_metric, self.n_jobs)
-            result_str = self.get_booster().eval_set([(Xyq, "eval")], feval=metric)
-        else:
-            result_str = self.get_booster().eval(Xyq)
+        booster = self.get_booster()
+        _, end = self._get_iteration_range(None)
+        if 0 < end < booster.num_boosted_rounds():
+            # Use the best iteration from early stopping, consistent with `predict`.
+            booster = booster[:end]
+        _, metric, _ = self._configure_fit(None, {})
+        result_str = booster.eval_set([(Xyq, "eval")], feval=metric)
 
         metric_score = _parse_eval_str(result_str)
         return metric_score[-1][1]

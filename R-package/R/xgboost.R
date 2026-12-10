@@ -324,6 +324,8 @@ process.y.margin.and.objective <- function(
     n_targets <- 1L
     if (objective == "reg:quantileerror" && NROW(params$quantile_alpha) > 1) {
       n_targets <- NROW(params$quantile_alpha)
+    } else if (objective == "reg:expectileerror" && NROW(params$expectile_alpha) > 1) {
+      n_targets <- NROW(params$expectile_alpha)
     }
 
     if (!is.null(base_margin)) {
@@ -924,11 +926,11 @@ check.early.stopping.rounds <- function(early_stopping_rounds, eval_set) {
 #' - `"reg:squaredlogerror"`: regression with squared log loss \eqn{\frac{1}{2}[log(pred + 1) - log(label + 1)]^2}.  All input labels are required to be greater than -1.  Also, see metric `rmsle` for possible issue  with this objective.
 #' - `"reg:pseudohubererror"`: regression with Pseudo Huber loss, a twice differentiable alternative to absolute loss.
 #' - `"reg:absoluteerror"`: Regression with L1 error. When tree model is used, leaf value is refreshed after tree construction. If used in distributed training, the leaf value is calculated as the mean value from all workers, which is not guaranteed to be optimal.
-#' - `"reg:quantileerror"`: Quantile loss, also known as "pinball loss". See later sections for its parameter and [Quantile Regression](https://xgboost.readthedocs.io/en/latest/python/examples/quantile_regression.html#sphx-glr-python-examples-quantile-regression-py) for a worked example.
+#' - `"reg:quantileerror"`: Quantile loss, also known as "pinball loss". See later sections for its parameter and [Prediction Intervals](https://xgboost.readthedocs.io/en/latest/python/examples/prediction_intervals.html#sphx-glr-python-examples-prediction-intervals-py) for a worked example.
+#' - `"reg:expectileerror"`: Expectile loss. See later sections for its parameter.
 #' - `"binary:logistic"`: logistic regression for binary classification, output probability
 #' - `"binary:hinge"`: hinge loss for binary classification. This makes predictions of 0 or 1, rather than producing probabilities.
 #' - `"count:poisson"`: Poisson regression for count data, output mean of Poisson distribution.
-#'   `"max_delta_step"` is set to 0.7 by default in Poisson regression (used to safeguard optimization)
 #' - `"survival:cox"`: Cox regression for right censored survival time data (negative values are considered right censored).
 #'
 #'   Note that predictions are returned on the hazard ratio scale (i.e., as HR = exp(marginal_prediction) in the proportional hazard function `h(t) = h0(t) * HR`).
@@ -1147,11 +1149,11 @@ xgboost <- function(
   grow_policy = NULL,
   num_parallel_tree = NULL,
   multi_strategy = NULL,
+  multi_projection_ratio = NULL,
   base_score = NULL,
   seed_per_iteration = NULL,
   device = NULL,
   disable_default_eval_metric = NULL,
-  use_rmm = NULL,
   max_cached_hist_node = NULL,
   max_cat_to_onehot = NULL,
   max_cat_threshold = NULL,
@@ -1165,6 +1167,7 @@ xgboost <- function(
   tweedie_variance_power = NULL,
   huber_slope = NULL,
   quantile_alpha = NULL,
+  expectile_alpha = NULL,
   aft_loss_distribution = NULL,
   ...
 ) {
@@ -1192,6 +1195,10 @@ xgboost <- function(
     use_qdm
   )
   eval_set <- process.eval.set(eval_set, lst_args)
+  early_stopping_rounds <- check.early.stopping.rounds(
+    early_stopping_rounds,
+    eval_set
+  )
 
   if (use_qdm && hasName(params, "max_bin")) {
     lst_args$dmatrix_args$max_bin <- params$max_bin
@@ -1223,7 +1230,8 @@ xgboost <- function(
     nrounds = nrounds,
     verbose = verbosity,
     print_every_n = print_every_n,
-    evals = evals
+    evals = evals,
+    early_stopping_rounds = early_stopping_rounds
   )
   attributes(model)$metadata <- lst_args$metadata
   attributes(model)$call <- match.call()
@@ -1317,7 +1325,7 @@ xgboost <- function(
 #'
 #' Note that this check might add some sizable latency to the predictions, so it's
 #' recommended to disable it for performance-sensitive applications.
-#' @param ... Not used.
+#' @param ... Not used. Passing any argument here produces a warning.
 #' @return Either a numeric vector (for 1D outputs), numeric matrix (for 2D outputs), numeric array
 #' (for 3D and higher), or `factor` (for class predictions). See documentation for parameter `type`
 #' for details about what the output type and shape will be.
@@ -1352,6 +1360,15 @@ predict.xgboost <- function(
     stop(
       "Predictions on 'xgb.DMatrix' objects are not supported with 'xgboost' class.",
       " Try 'xgb.train' or 'predict.xgb.Booster'."
+    )
+  }
+
+  if (...length()) {
+    arg_names <- setdiff(...names(), "")
+    warning(
+      "Arguments passed through '...' are ignored",
+      if (length(arg_names)) paste0(": ", paste(arg_names, collapse = ", ")),
+      "."
     )
   }
 
@@ -1450,6 +1467,12 @@ predict.xgboost <- function(
         warning("Cannot add quantile names to output due to clashes in their character conversions")
         names_use <- NULL
       }
+    } else if (NROW(attributes(object)$params$expectile_alpha) > 1L) {
+      names_use <- paste0("e", attributes(object)$params$expectile_alpha)
+      if (anyDuplicated(names_use)) {
+        warning("Cannot add expectile names to output due to clashes in their character conversions")
+        names_use <- NULL
+      }
     }
     if (NROW(names_use)) {
       dimnames_out <- dimnames(out)
@@ -1502,6 +1525,15 @@ print.xgboost <- function(x, ...) {
       ifelse(length(attributes(x)$params$quantile_alpha) > 1L, "s", ""),
       ": ",
       printable_head(attributes(x)$params$quantile_alpha),
+      "\n",
+      sep = ""
+    )
+  } else if (NROW(attributes(x)$params$expectile_alpha)) {
+    cat(
+      "Prediction expectile",
+      ifelse(length(attributes(x)$params$expectile_alpha) > 1L, "s", ""),
+      ": ",
+      printable_head(attributes(x)$params$expectile_alpha),
       "\n",
       sep = ""
     )

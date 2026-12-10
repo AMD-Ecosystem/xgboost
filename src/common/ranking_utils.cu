@@ -1,27 +1,26 @@
 /**
- * Copyright 2023-2024, XGBoost Contributors
+ * Copyright 2023-2026, XGBoost Contributors
  */
-#include <thrust/functional.h>                  // for maximum
-#include <thrust/iterator/counting_iterator.h>  // for make_counting_iterator
-#include <thrust/logical.h>                     // for none_of, all_of
-#include <thrust/pair.h>                        // for pair, make_pair
-#include <thrust/reduce.h>                      // for reduce
-#include <thrust/scan.h>                        // for inclusive_scan
+#include <thrust/logical.h>  // for none_of, all_of
+#include <thrust/reduce.h>   // for reduce
+#include <thrust/scan.h>     // for inclusive_scan
 
-#include <cstddef>                              // for size_t
+#include <cstddef>           // for size_t
+#include <cuda/std/utility>  // for pair
 
-#include "algorithm.cuh"                        // for SegmentedArgSort
-#include "cuda_context.cuh"                     // for CUDAContext
-#include "device_helpers.cuh"                   // for MakeTransformIterator, LaunchN
-#include "optional_weight.h"                    // for MakeOptionalWeights, OptionalWeights
-#include "ranking_utils.cuh"                    // for ThreadsForMean
+#include "algorithm.cuh"       // for SegmentedArgSort
+#include "cuda_compat.cuh"     // for CUDA compatibility
+#include "cuda_context.cuh"    // for CUDAContext
+#include "device_helpers.cuh"  // for MakeTransformIterator, LaunchN
+#include "optional_weight.h"   // for MakeOptionalWeights, OptionalWeights
+#include "ranking_utils.cuh"   // for ThreadsForMean
 #include "ranking_utils.h"
-#include "threading_utils.cuh"                  // for SegmentedTrapezoidThreads
-#include "xgboost/base.h"                       // for XGBOOST_DEVICE, bst_group_t
-#include "xgboost/context.h"                    // for Context
-#include "xgboost/linalg.h"                     // for VectorView, All, Range
-#include "xgboost/logging.h"                    // for CHECK
-#include "xgboost/span.h"                       // for Span
+#include "threading_utils.cuh"  // for SegmentedTrapezoidThreads
+#include "xgboost/base.h"       // for XGBOOST_DEVICE, bst_group_t
+#include "xgboost/context.h"    // for Context
+#include "xgboost/linalg.h"     // for VectorView, All, Range
+#include "xgboost/logging.h"    // for CHECK
+#include "xgboost/span.h"       // for Span
 
 #if defined(XGBOOST_USE_HIP)
 #include <hipcub/hipcub.hpp>
@@ -34,10 +33,10 @@ void CalcQueriesDCG(Context const* ctx, linalg::VectorView<float const> d_labels
                     common::Span<bst_group_t const> d_group_ptr, std::size_t k,
                     linalg::VectorView<double> out_dcg) {
   CHECK_EQ(d_group_ptr.size() - 1, out_dcg.Size());
-  using IdxGroup = thrust::pair<std::size_t, std::size_t>;
+  using IdxGroup = cuda::std::pair<std::size_t, std::size_t>;
   auto group_it = dh::MakeTransformIterator<IdxGroup>(
-      thrust::make_counting_iterator(0ull), [=] XGBOOST_DEVICE(std::size_t idx) {
-        return thrust::make_pair(idx, dh::SegmentId(d_group_ptr, idx));  // NOLINT
+      dh::make_counting_iterator(0ull), [=] XGBOOST_DEVICE(std::size_t idx) {
+        return cuda::std::make_pair(idx, dh::SegmentId(d_group_ptr, idx));
       });
   auto value_it = dh::MakeTransformIterator<double>(
       group_it,
@@ -152,10 +151,10 @@ void RankingCache::InitOnCUDA(Context const* ctx, MetaInfo const& info) {
   auto d_group_ptr = DataGroupPtr(ctx);
   std::size_t n_groups = Groups();
 
-  auto it = dh::MakeTransformIterator<std::size_t>(thrust::make_counting_iterator(0ul),
+  auto it = dh::MakeTransformIterator<std::size_t>(dh::make_counting_iterator(0ul),
                                                    GroupSizeOp{d_group_ptr});
   max_group_size_ =
-      thrust::reduce(cuctx->CTP(), it, it + n_groups, 0ul, thrust::maximum<std::size_t>{});
+      thrust::reduce(cuctx->CTP(), it, it + n_groups, 0ul, dh::maximum<std::size_t>{});
 
   threads_group_ptr_.SetDevice(ctx->Device());
   threads_group_ptr_.Resize(n_groups + 1, 0);
@@ -176,8 +175,7 @@ void RankingCache::InitOnCUDA(Context const* ctx, MetaInfo const& info) {
   sorted_idx_cache_.Resize(info.labels.Size(), 0);
 
   auto weight = common::MakeOptionalWeights(ctx->Device(), info.weights_);
-  auto w_it =
-      dh::MakeTransformIterator<double>(thrust::make_counting_iterator(0ul), WeightOp{weight});
+  auto w_it = dh::MakeTransformIterator<double>(dh::make_counting_iterator(0ul), WeightOp{weight});
   weight_norm_ = static_cast<double>(n_groups) / thrust::reduce(w_it, w_it + n_groups);
 }
 

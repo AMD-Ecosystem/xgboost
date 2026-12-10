@@ -1,5 +1,5 @@
 /**
- * Copyright 2017-2023 by XGBoost Contributors
+ * Copyright 2017-2026, XGBoost Contributors
  */
 #ifndef XGBOOST_DATA_ELLPACK_PAGE_H_
 #define XGBOOST_DATA_ELLPACK_PAGE_H_
@@ -11,6 +11,11 @@
 #include "xgboost/data.h"         // for DMatrix, BatchParam
 
 namespace xgboost {
+namespace common {
+/** @brief The type of the bytes of the buffer of an ELLPACK page. */
+using CompressedByteT = unsigned char;
+}  // namespace common
+
 class EllpackPageImpl;
 /**
  * @brief A page stored in ELLPACK format.

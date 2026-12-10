@@ -23,6 +23,7 @@
 #include <chrono>
 #include <cstddef>  // for size_t
 #include <hipcub/hipcub.hpp>
+#include <limits>   // for numeric_limits
 #include <hipcub/util_allocator.hpp>
 #include <rocprim/rocprim.hpp>
 #include <numeric>
@@ -33,6 +34,7 @@
 
 #include "../collective/communicator-inl.h"
 #include "common.h"
+#include "cuda_compat.cuh"  // for make_counting_iterator, maximum
 #include "cuda_rt_utils.h"  // for curt::AllVisibleGPUs
 #include "cuda_stream.h"    // for curt::StreamRef (CUDAStreamView conversion)
 #include "device_vector.cuh"  // MemoryLogger, allocators, device_vector (single source)
@@ -156,6 +158,9 @@ inline auto GetDevice(xgboost::Context const* ctx) {
 
 /** \brief Warp size in threads. AMD supports 64; use 32 for CUDA compatibility. */
 constexpr int WarpThreads() { return 64; }
+
+/** \brief Lane mask covering a full wavefront (HIP warp-sync intrinsics take 64-bit masks). */
+constexpr std::uint64_t WarpFullMask() { return ~static_cast<std::uint64_t>(0); }
 
 inline size_t TotalMemory(int device_idx) {
   size_t device_free = 0;
@@ -923,6 +928,10 @@ class CUDAStreamView {
   operator hipStream_t() const {  // NOLINT
     return stream_;
   }
+  // Master's APIs take `curt::StreamRef`, whose constructor is explicit.
+  operator xgboost::curt::StreamRef() const {  // NOLINT
+    return xgboost::curt::StreamRef{stream_};
+  }
   void Sync() { dh::safe_cuda(hipStreamSynchronize(stream_)); }
 };
 
@@ -944,6 +953,35 @@ void CopyTo(Src const &src, Dst *dst, CUDAStreamView stream = DefaultStream()) {
   static_assert(std::is_same_v<SVT, DVT>, "Host and device containers must have same value type.");
   dh::safe_cuda(hipMemcpyAsync(thrust::raw_pointer_cast(dst->data()), src.data(),
                                 src.size() * sizeof(SVT), hipMemcpyDefault, stream));
+}
+
+// The temporary array can't be resized, it must have the same size as the source.
+template <class Src, typename T>
+void CopyTo(Src const &src, TemporaryArray<T> *dst, ::xgboost::curt::StreamRef stream) {
+  CHECK_EQ(src.size(), dst->size());
+  using SVT = std::remove_cv_t<typename Src::value_type>;
+  static_assert(std::is_same_v<SVT, T>, "Host and device containers must have same value type.");
+  dh::safe_cuda(hipMemcpyAsync(dst->data().get(), src.data(), src.size() * sizeof(T),
+                               hipMemcpyDefault, stream));
+}
+
+/**
+ * @brief HIP counterpart of the CUDA batched memcpy wrapper. HIP has no batched API, so
+ *        the copies are issued one by one in stream order.
+ */
+template <hipMemcpyKind kind, typename T, typename U>
+[[nodiscard]] hipError_t MemcpyBatchAsync(T **dsts, U **srcs, std::size_t const *sizes,
+                                          std::size_t count, std::size_t *fail_idx,
+                                          hipStream_t stream) {
+  for (std::size_t i = 0; i < count; ++i) {
+    auto status = hipMemcpyAsync(dsts[i], srcs[i], sizes[i], kind, stream);
+    if (status != hipSuccess) {
+      *fail_idx = i;
+      return status;
+    }
+  }
+  *fail_idx = std::numeric_limits<std::size_t>::max();
+  return hipSuccess;
 }
 
 inline auto CachingThrustPolicy() {

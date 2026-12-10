@@ -31,7 +31,7 @@ from numpy import typing as npt
 from numpy.random import Generator as RNG
 from scipy import sparse
 
-from ..compat import concat
+from ..compat import concat, import_cudf
 from ..core import DataIter, DMatrix, QuantileDMatrix
 from ..data import is_pd_cat_dtype, pandas_pyarrow_mapper
 from ..sklearn import ArrayLike, XGBRanker
@@ -373,7 +373,7 @@ def get_ames_housing() -> Tuple[DataFrameT, np.ndarray]:
             x,
             dtype=pd.CategoricalDtype(
                 # not NA
-                filter(lambda x: isinstance(x, str), keys)
+                [key for key in keys if isinstance(key, str)]
             ),
         )
         return series
@@ -503,7 +503,7 @@ def get_ames_housing() -> Tuple[DataFrameT, np.ndarray]:
         if isinstance(df[c].dtype, pd.CategoricalDtype):
             y += df[c].cat.codes.astype(np.float64)
         else:
-            y += df[c].values
+            y += df[c].to_numpy()
 
     # Shift and scale to match the original y.
     y *= 79442.50288288662 / y.std()
@@ -615,7 +615,9 @@ class ClickFold:
 
 
 class RelDataCV(NamedTuple):
-    """Simple data struct for holding a train-test split of a learning to rank dataset."""
+    """Simple data struct for holding a train-test split of a learning to rank
+    dataset.
+    """
 
     train: RelData
     test: RelData
@@ -808,6 +810,29 @@ def simulate_clicks(cv_data: RelDataCV) -> Tuple[ClickFold, Optional[ClickFold]]
             for i in range(len(X_lst))
         )
     return train, test
+
+
+def make_ltr(
+    n_samples: int,
+    n_features: int,
+    n_query_groups: int,
+    max_rel: int,
+    sort_qid: bool = True,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Make a dataset for testing LTR."""
+    rng = np.random.default_rng(1994)
+    X = rng.normal(0, 1.0, size=n_samples * n_features).reshape(n_samples, n_features)
+    y = np.sum(X, axis=1)
+    y -= y.min()
+    y = np.round(y / y.max() * max_rel).astype(np.int32)
+
+    qid = rng.integers(0, n_query_groups, size=n_samples, dtype=np.int32)
+    w = rng.normal(0, 1.0, size=n_query_groups)
+    w -= np.min(w)
+    w /= np.max(w)
+    if sort_qid:
+        qid = np.sort(qid)
+    return X, y, qid, w
 
 
 def sort_ltr_samples(
@@ -1014,6 +1039,7 @@ def make_categorical(
     n_categories: int,
     *,
     onehot: bool,
+    n_targets: int = 1,
     sparsity: float = 0.0,
     cat_ratio: float = 1.0,
     shuffle: bool = False,
@@ -1029,6 +1055,9 @@ def make_categorical(
         Number of categories for categorical features.
     onehot:
         Should we apply one-hot encoding to the data?
+    n_targets:
+        Number of targets. When greater than 1, the label is a 2D array with shape
+        ``(n_samples, n_targets)``.
     sparsity:
         The ratio of the amount of missing values over the number of all entries.
     cat_ratio:
@@ -1059,22 +1088,34 @@ def make_categorical(
                 categories = np.array(unique_random_strings(n_categories, i))
                 c = row_rng.choice(categories, size=n_samples, replace=True)
             else:
-                categories = np.arange(0, n_categories)
-                c = row_rng.randint(low=0, high=n_categories, size=n_samples)
+                if not np.issubdtype(cat_dtype, np.integer):
+                    raise ValueError("cat_dtype must be an integer type")
+                categories = np.arange(0, n_categories, dtype=cat_dtype)
+                c = row_rng.randint(
+                    low=0,
+                    high=n_categories,
+                    size=n_samples,
+                    dtype=cat_dtype,  # type: ignore[arg-type]
+                )
 
-            df[str(i)] = pd.Series(c, dtype="category")
+            df[str(i)] = pd.Series(c, dtype=cat_dtype).astype("category")
             df[str(i)] = df[str(i)].cat.set_categories(categories)
         else:
             num = row_rng.randint(low=0, high=n_categories, size=n_samples)
             df[str(i)] = pd.Series(num, dtype=num.dtype)
 
-    label = np.zeros(shape=(n_samples,))
+    target_rng = np.random.RandomState(random_state + 2)
+    label: np.ndarray = np.ones((n_samples, n_targets))
     for col in df.columns:
         if isinstance(df[col].dtype, pd.CategoricalDtype):
-            label += df[col].cat.codes
+            codes = df[col].cat.codes.values
+            effects = target_rng.normal(size=(len(df[col].cat.categories), n_targets))
+            label += effects[codes]
         else:
-            label += df[col]
-    label += 1
+            w = target_rng.uniform(low=0.5, high=1.5, size=n_targets)
+            label += np.outer(df[col].values, w)
+    if n_targets == 1:
+        label = label.squeeze(axis=1)
 
     if sparsity > 0.0:
         for i in range(n_features):
@@ -1096,7 +1137,7 @@ def make_categorical(
 
     if device != "cpu":
         assert device in ["cuda", "gpu"]
-        import cudf
+        cudf = import_cudf()
         import cupy
 
         df = cudf.from_pandas(df)
@@ -1116,12 +1157,14 @@ class IteratorForTest(DataIter):
         cache: Optional[str],
         on_host: bool = False,
         min_cache_page_bytes: Optional[int] = None,
+        force_gc: bool = False,
     ) -> None:
         assert len(X) == len(y)
         self.X = X
         self.y = y
         self.w = w
         self.it = 0
+        self.force_gc = force_gc
         super().__init__(
             cache_prefix=cache,
             on_host=on_host,
@@ -1141,7 +1184,10 @@ class IteratorForTest(DataIter):
             label=self.y[self.it].copy(),
             weight=self.w[self.it].copy() if self.w else None,
         )
-        gc.collect()  # clear up the copy, see if XGBoost access freed memory.
+        # Full heap scans per batch dominate small matrix tests. Dedicated lifetime
+        # tests force collection; other tests still pass temporary copies above.
+        if self.force_gc:
+            gc.collect()
         self.it += 1
         return True
 

@@ -1,12 +1,13 @@
 # pylint: disable=unused-import
 """For compatibility and optional dependencies."""
 
+from __future__ import annotations
+
 import functools
 import importlib.util
 import logging
-import sys
 import types
-from typing import TYPE_CHECKING, Any, Sequence, TypeGuard, cast
+from typing import TYPE_CHECKING, Any, Literal, Sequence, TypeGuard, cast, overload
 
 import numpy as np
 
@@ -16,13 +17,11 @@ if TYPE_CHECKING:
     import pandas as pd
     import pyarrow as pa
 
-assert sys.version_info[0] == 3, "Python 2 is no longer supported."
-
 
 def py_str(x: bytes | None) -> str:
     """convert c string back to python string"""
     assert x is not None  # ctypes might return None
-    return x.decode("utf-8")  # type: ignore
+    return x.decode("utf-8")
 
 
 def lazy_isinstance(instance: Any, module: str, name: str) -> bool:
@@ -34,46 +33,6 @@ def lazy_isinstance(instance: Any, module: str, name: str) -> bool:
     is_same_module = cls.__module__ == module
     has_same_name = cls.__name__ == name
     return is_same_module and has_same_name
-
-
-# sklearn
-try:
-    from sklearn import __version__ as _sklearn_version
-    from sklearn.base import BaseEstimator as XGBModelBase
-    from sklearn.base import ClassifierMixin as XGBClassifierBase
-    from sklearn.base import RegressorMixin as XGBRegressorBase
-
-    try:
-        from sklearn.model_selection import StratifiedKFold as XGBStratifiedKFold
-    except ImportError:
-        from sklearn.cross_validation import StratifiedKFold as XGBStratifiedKFold
-
-    # sklearn.utils Tags types can be imported unconditionally once
-    # xgboost's minimum scikit-learn version is 1.6 or higher
-    try:
-        from sklearn.utils import Tags as _sklearn_Tags
-    except ImportError:
-        _sklearn_Tags = object
-
-    SKLEARN_INSTALLED = True
-
-except ImportError:
-    SKLEARN_INSTALLED = False
-
-    # used for compatibility without sklearn
-    class XGBModelBase:  # type: ignore[no-redef]
-        """Dummy class for sklearn.base.BaseEstimator."""
-
-    class XGBClassifierBase:  # type: ignore[no-redef]
-        """Dummy class for sklearn.base.ClassifierMixin."""
-
-    class XGBRegressorBase:  # type: ignore[no-redef]
-        """Dummy class for sklearn.base.RegressorMixin."""
-
-    XGBStratifiedKFold = None
-
-    _sklearn_Tags = object
-    _sklearn_version = object
 
 
 _logger = logging.getLogger(__name__)
@@ -91,6 +50,17 @@ def is_cudf_available() -> bool:
     except ImportError:
         _logger.exception("Importing cuDF failed, use DMatrix instead of QDM")
         return False
+
+
+@functools.cache
+def import_cudf() -> types.ModuleType:
+    """Import cuDF with memory cache."""
+    if not is_cudf_available():
+        raise ImportError("`cudf` is required for handling CUDA dataframes.")
+
+    import cudf
+
+    return cudf
 
 
 @functools.cache
@@ -157,12 +127,29 @@ def is_pandas_available() -> bool:
     return True
 
 
-try:
+@functools.cache
+def _load_scipy() -> types.ModuleType:
     import scipy.sparse as scipy_sparse
-    from scipy.sparse import csr_matrix as scipy_csr
-except ImportError:
-    scipy_sparse = False
-    scipy_csr = object
+
+    return scipy_sparse
+
+
+@overload
+def import_scipy_sparse(required: Literal[True]) -> types.ModuleType: ...
+
+
+@overload
+def import_scipy_sparse(required: Literal[False]) -> None | types.ModuleType: ...
+
+
+def import_scipy_sparse(required: bool) -> types.ModuleType | None:
+    """Import scipy lazily to reduce overhead."""
+    try:
+        return _load_scipy()
+    except ImportError:
+        if required:
+            raise
+        return None
 
 
 def _is_polars_lazyframe(data: DataType) -> bool:
@@ -255,24 +242,27 @@ def concat(value: Sequence[_T]) -> _T:  # pylint: disable=too-many-return-statem
     """Concatenate row-wise."""
     if isinstance(value[0], np.ndarray):
         value_arr = cast(Sequence[np.ndarray], value)
-        return np.concatenate(value_arr, axis=0)
-    if scipy_sparse and isinstance(value[0], scipy_sparse.csr_matrix):
-        return scipy_sparse.vstack(value, format="csr")
-    if scipy_sparse and isinstance(value[0], scipy_sparse.csc_matrix):
-        return scipy_sparse.vstack(value, format="csc")
-    if scipy_sparse and isinstance(value[0], scipy_sparse.spmatrix):
+        return cast(_T, np.concatenate(value_arr, axis=0))
+    ss = import_scipy_sparse(required=False)
+    if ss and isinstance(value[0], ss.csr_matrix):
+        return ss.vstack(value, format="csr")
+    if ss and isinstance(value[0], ss.csc_matrix):
+        return ss.vstack(value, format="csc")
+    if ss and isinstance(value[0], ss.spmatrix):
         # other sparse format will be converted to CSR.
-        return scipy_sparse.vstack(value, format="csr")
+        return ss.vstack(value, format="csr")
     if _is_pandas_df(value[0]) or _is_pandas_series(value[0]):
+        import pandas as pd
         from pandas import concat as pd_concat
 
-        return pd_concat(value, axis=0)
+        value_pd = cast(Sequence[pd.DataFrame | pd.Series], value)
+        return cast(_T, pd_concat(value_pd, axis=0))
     if lazy_isinstance(value[0], "cudf.core.dataframe", "DataFrame") or lazy_isinstance(
         value[0], "cudf.core.series", "Series"
     ):
-        from cudf import concat as CUDF_concat
+        cudf = import_cudf()
 
-        return CUDF_concat(value, axis=0)
+        return cudf.concat(value, axis=0)
     if _is_cupy_alike(value[0]):
         import cupy
 

@@ -9,6 +9,7 @@
 #include <dmlc/parameter.h>
 
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -62,13 +63,14 @@ struct GBTreeModelParam : public dmlc::Parameter<GBTreeModelParam> {
 
 struct GBTreeModel : public Model {
  public:
-  explicit GBTreeModel(LearnerModelParam const* learner_model, Context const* ctx)
-      : learner_model_param{learner_model}, ctx_{ctx} {}
-  void Configure(Args const& cfg) {
+  explicit GBTreeModel(LearnerModelState const* learner_model, Context const* ctx)
+      : learner_model_state{learner_model}, ctx_{ctx} {}
+  std::set<std::string> Configure(Args const& cfg) {
     // initialize model parameters if not yet been initialized.
     if (trees.size() == 0) {
-      param.UpdateAllowUnknown(cfg);
+      return UpdateAndGetUsedParameters(&param, cfg);
     }
+    return {};
   }
   /** @brief Move existing trees into the update queue. */
   void InitTreesToUpdate();
@@ -100,7 +102,7 @@ struct GBTreeModel : public Model {
   }
 
   /** @brief Global model properties. */
-  LearnerModelParam const* learner_model_param;
+  LearnerModelState const* learner_model_state;
   /** @brief GBTree model parameters. */
   GBTreeModelParam param;
   /*! \brief vector of trees stored in the model */
@@ -115,6 +117,12 @@ struct GBTreeModel : public Model {
    * @brief Number of trees accumulated for each iteration.
    */
   std::vector<bst_tree_t> iteration_indptr{0};
+  /*! \brief Per-tree weights. An empty vector represents unit weights. */
+  std::vector<bst_float> weight_drop;
+
+  [[nodiscard]] std::vector<bst_float> const* TreeWeights() const {
+    return weight_drop.empty() ? nullptr : &weight_drop;
+  }
 
   [[nodiscard]] CatContainer const* Cats() const { return this->cats_.get(); }
   [[nodiscard]] CatContainer* Cats() { return this->cats_.get(); }
@@ -126,12 +134,14 @@ struct GBTreeModel : public Model {
    * @brief Getter for the tree group index.
    */
   common::Span<bst_target_t const> TreeGroups(DeviceOrd device) const;
+  [[nodiscard]] std::mutex& Mutex() const { return tree_view_mu_; }
 
  private:
   /**
    * @brief Categories in the training data.
    */
   std::shared_ptr<CatContainer> cats_{std::make_shared<CatContainer>()};
+  mutable std::mutex tree_view_mu_;
   Context const* ctx_;
 };
 }  // namespace gbm

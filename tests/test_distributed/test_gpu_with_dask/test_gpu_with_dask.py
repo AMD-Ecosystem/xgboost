@@ -1,28 +1,28 @@
-"""Copyright 2019-2024, XGBoost contributors"""
+"""Copyright 2019-2026, XGBoost contributors"""
 
 import asyncio
 import json
 from collections import OrderedDict
 from inspect import signature
+from pathlib import Path
 from typing import Any, Dict, List, Type, TypeVar
 
 import numpy as np
 import pytest
 from hypothesis import given, note, settings, strategies
 from hypothesis._settings import duration
-from packaging.version import parse as parse_version
 
 import xgboost as xgb
 from xgboost import testing as tm
 from xgboost.collective import CommunicatorContext
 from xgboost.testing.dask import get_rabit_args, make_categorical, run_recode
-from xgboost.testing.params import hist_parameter_strategy
+from xgboost.testing.params import (
+    hist_multi_parameter_strategy,
+    hist_parameter_strategy,
+)
 
 from ..test_with_dask.test_with_dask import (
     generate_array,
-)
-from ..test_with_dask.test_with_dask import kCols as random_cols
-from ..test_with_dask.test_with_dask import (
     run_auc,
     run_boost_from_prediction,
     run_boost_from_prediction_multi_class,
@@ -34,6 +34,7 @@ from ..test_with_dask.test_with_dask import (
     run_tree_stats,
     suppress,
 )
+from ..test_with_dask.test_with_dask import kCols as random_cols
 
 pytestmark = [
     pytest.mark.skipif(**tm.no_dask()),
@@ -44,16 +45,19 @@ pytestmark = [
 import cudf
 import dask
 import dask.dataframe as dd
-from dask import __version__ as dask_version
 from dask import array as da
 from dask.distributed import Client
 from dask_cuda import LocalCUDACluster
 
 from xgboost import dask as dxgb
-from xgboost.testing.dask import check_init_estimation, check_uneven_nan
-
-dask_version_ge110 = dask_version and parse_version(dask_version) >= parse_version(
-    "2024.11.0"
+from xgboost.testing.dask import (
+    check_init_estimation,
+    check_multi_output_tree_classifier,
+    check_multi_output_tree_regressor,
+    check_multi_output_tree_shap,
+    check_multi_projection_ratio,
+    check_uneven_nan,
+    deterministic_dmatrix,
 )
 
 
@@ -197,21 +201,15 @@ def run_gpu_hist(
     )["history"]["train"][dataset.metric]
     note(str(history))
 
-    # See note on `ObjFunction::UpdateTreeLeaf`.
-    update_leaf = dataset.name.endswith("-l1")
-    if update_leaf:
-        assert history[0] + 1e-2 >= history[-1]
-        return
-    else:
-        assert tm.non_increasing(history)
+    assert tm.non_increasing(history, tolerance=1e-3)
 
 
 def test_tree_stats() -> None:
-    with LocalCUDACluster(n_workers=1) as cluster:
+    with LocalCUDACluster(n_workers=1, dashboard_address=None) as cluster:
         with Client(cluster) as client:
             local = run_tree_stats(client, "hist", "cuda")
 
-    with LocalCUDACluster(n_workers=2) as cluster:
+    with LocalCUDACluster(n_workers=2, dashboard_address=None) as cluster:
         with Client(cluster) as client:
             distributed = run_tree_stats(client, "hist", "cuda")
 
@@ -223,22 +221,25 @@ class TestDistributedGPU:
     def test_boost_from_prediction(self, local_cuda_client: Client) -> None:
         from sklearn.datasets import load_breast_cancer, load_iris
 
-        X_, y_ = load_breast_cancer(return_X_y=True)
-        X = dd.from_array(X_, chunksize=100).to_backend("cudf")
-        y = dd.from_array(y_, chunksize=100).to_backend("cudf")
-        run_boost_from_prediction(X, y, "hist", "cuda", local_cuda_client)
+        with deterministic_dmatrix(local_cuda_client):
+            X_, y_ = load_breast_cancer(return_X_y=True)
+            X = dd.from_array(X_, chunksize=100).to_backend("cudf")
+            y = dd.from_array(y_, chunksize=100).to_backend("cudf")
+            run_boost_from_prediction(X, y, "hist", "cuda", local_cuda_client)
 
-        X_, y_ = load_iris(return_X_y=True)
-        X = dd.from_array(X_, chunksize=50).to_backend("cudf")
-        y = dd.from_array(y_, chunksize=50).to_backend("cudf")
-        run_boost_from_prediction_multi_class(X, y, "hist", "cuda", local_cuda_client)
+            X_, y_ = load_iris(return_X_y=True)
+            X = dd.from_array(X_, chunksize=50).to_backend("cudf")
+            y = dd.from_array(y_, chunksize=50).to_backend("cudf")
+            run_boost_from_prediction_multi_class(
+                X, y, "hist", "cuda", local_cuda_client
+            )
 
     def test_init_estimation(self, local_cuda_client: Client) -> None:
         check_init_estimation("hist", "cuda", local_cuda_client)
 
     def test_uneven_nan(self) -> None:
         n_workers = 2
-        with LocalCUDACluster(n_workers=n_workers) as cluster:
+        with LocalCUDACluster(n_workers=n_workers, dashboard_address=None) as cluster:
             with Client(cluster) as client:
                 check_uneven_nan(client, "hist", "cuda", n_workers)
 
@@ -275,6 +276,47 @@ class TestDistributedGPU:
         run_gpu_hist(params, num_rounds, dataset, dmatrix_type, local_cuda_client)
 
     @given(
+        params=hist_multi_parameter_strategy,
+        num_rounds=strategies.integers(1, 3),
+        dataset=tm.multi_dataset_strategy,
+    )
+    @settings(
+        deadline=duration(seconds=120),
+        max_examples=10,
+        suppress_health_check=suppress,
+        print_blob=True,
+    )
+    @pytest.mark.skipif(**tm.no_cupy())
+    def test_gpu_hist_multi(
+        self,
+        params: Dict,
+        num_rounds: int,
+        dataset: tm.TestDataset,
+        local_cuda_client: Client,
+    ) -> None:
+        params["tree_method"] = "hist"
+        run_gpu_hist(
+            params, num_rounds, dataset, dxgb.DaskQuantileDMatrix, local_cuda_client
+        )
+
+    @pytest.mark.skipif(**tm.no_cupy())
+    def test_gpu_hist_multi_regressor(self, local_cuda_client: Client) -> None:
+        check_multi_output_tree_regressor(local_cuda_client, "cuda")
+
+    @pytest.mark.skipif(**tm.no_cupy())
+    def test_multi_projection_ratio(self, local_cuda_client: Client) -> None:
+        check_multi_projection_ratio(local_cuda_client, "cuda")
+
+    @pytest.mark.skipif(**tm.no_cupy())
+    @pytest.mark.skipif(**tm.no_dask_cudf())
+    def test_gpu_hist_multi_classifier(self, local_cuda_client: Client) -> None:
+        check_multi_output_tree_classifier(local_cuda_client, "cuda")
+
+    @pytest.mark.skipif(**tm.no_cupy())
+    def test_gpu_hist_multi_shap(self, local_cuda_client: Client) -> None:
+        check_multi_output_tree_shap(local_cuda_client, "cuda")
+
+    @given(
         params=hist_parameter_strategy,
         num_rounds=strategies.integers(1, 20),
         dataset=tm.make_dataset_strategy(),
@@ -302,10 +344,8 @@ class TestDistributedGPU:
         X, y = make_categorical(client, 1, 30, 13)
         X_valid, y_valid = make_categorical(client, 10000, 30, 13)
 
-        Xy = dxgb.DaskQuantileDMatrix(client, X, y, enable_categorical=True)
-        Xy_valid = dxgb.DaskQuantileDMatrix(
-            client, X_valid, y_valid, ref=Xy, enable_categorical=True
-        )
+        Xy = dxgb.DaskQuantileDMatrix(client, X, y)
+        Xy_valid = dxgb.DaskQuantileDMatrix(client, X_valid, y_valid, ref=Xy)
         # The error is from a worker. Dask cannot prioritize which worker's error to
         # propagate, it could be the emtpy DMatrix error or the collective communication
         # error. As a result, the test doesn't match the error message.
@@ -371,9 +411,6 @@ class TestDistributedGPU:
         dump = booster.get_dump(dump_format="json")
         assert len(dump) - booster.best_iteration == early_stopping_rounds + 1
 
-    @pytest.mark.xfail(
-        dask_version_ge110, reason="Test cannot pass with Dask 2024.11.0+"
-    )
     @pytest.mark.skipif(**tm.no_cudf())
     @pytest.mark.parametrize("model", ["boosting"])
     def test_dask_classifier(self, model: str, local_cuda_client: Client) -> None:
@@ -585,13 +622,13 @@ class TestDistributedGPU:
 
 
 @pytest.mark.skipif(**tm.no_dask_cudf())
-def test_categorical(local_cuda_client: Client) -> None:
+def test_categorical(tmp_path: Path, local_cuda_client: Client) -> None:
     X, y = make_categorical(local_cuda_client, 10000, 30, 13)
     X = X.to_backend("cudf")
 
     X_onehot, _ = make_categorical(local_cuda_client, 10000, 30, 13, onehot=True)
     X_onehot = X_onehot.to_backend("cudf")
-    run_categorical(local_cuda_client, "hist", "cuda", X, X_onehot, y)
+    run_categorical(local_cuda_client, "hist", "cuda", X, X_onehot, y, tmp_path)
 
 
 @pytest.mark.skipif(**tm.no_dask_cudf())
@@ -644,6 +681,8 @@ def test_nccl_load(local_cuda_client: Client, tree_method: str) -> None:
 
     def make_model() -> None:
         xgb.XGBRegressor(
+            # One boosting round exercises loading; further trees add no coverage here.
+            n_estimators=1,
             device="cuda",
             tree_method=tree_method,
             objective="reg:quantileerror",
@@ -664,7 +703,7 @@ def test_nccl_load(local_cuda_client: Client, tree_method: str) -> None:
     # nccl is loaded
     def run(wid: int) -> None:
         # FIXME(jiamingy): https://github.com/dmlc/xgboost/issues/9147
-        from xgboost.core import _LIB, _register_log_callback
+        from xgboost._c_api import _LIB, _register_log_callback
 
         _register_log_callback(_LIB)
 
@@ -706,13 +745,3 @@ async def run_from_dask_array_asyncio(scheduler_address: str) -> dxgb.TrainRetur
 
         client.shutdown()
         return output
-
-
-def test_invalid_quantile_blocks(local_cuda_client: Client) -> None:
-    X, y, _ = generate_array()
-    client = local_cuda_client
-    X = X.to_backend("cupy")
-    y = y.to_backend("cupy")
-    with pytest.raises(ValueError, match="must be greater than 0."):
-        Xy = dxgb.DaskQuantileDMatrix(client, X, y, max_quantile_batches=0)
-        dxgb.train(client, {"tree_method": "hist", "device": "cuda"}, dtrain=Xy)

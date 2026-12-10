@@ -23,9 +23,7 @@ namespace xgboost {
 // the handler to call instead of cudaSetDevice; only used for testing
 static void (*cudaSetDeviceHandler)(int) = nullptr;  // NOLINT
 
-void SetCudaSetDeviceHandler(void (*handler)(int)) {
-  cudaSetDeviceHandler = handler;
-}
+void SetCudaSetDeviceHandler(void (*handler)(int)) { cudaSetDeviceHandler = handler; }
 
 template <typename T>
 class HostDeviceVectorImpl {
@@ -52,11 +50,11 @@ class HostDeviceVectorImpl {
     }
   }
 
-  HostDeviceVectorImpl(HostDeviceVectorImpl<T>&& that) :
-    device_{that.device_},
-    data_h_{std::move(that.data_h_)},
-    data_d_{std::move(that.data_d_)},
-    gpu_access_{that.gpu_access_} {}
+  HostDeviceVectorImpl(HostDeviceVectorImpl<T>&& that)
+      : device_{that.device_},
+        data_h_{std::move(that.data_h_)},
+        data_d_{std::move(that.data_d_)},
+        gpu_access_{that.gpu_access_} {}
 
   ~HostDeviceVectorImpl() {
     if (device_.IsCUDA()) {
@@ -161,7 +159,9 @@ class HostDeviceVectorImpl {
   }
 
   void SetDevice(DeviceOrd device) {
-    if (device_ == device) { return; }
+    if (device_ == device) {
+      return;
+    }
     if (device_.IsCUDA()) {
       LazySyncHost(GPUAccess::kNone);
     }
@@ -178,39 +178,49 @@ class HostDeviceVectorImpl {
 
   template <typename... U>
   auto Resize(std::size_t new_size, U&&... args) {
-    if (new_size == Size()) {
+    auto const old_size = Size();
+    if (new_size == old_size) {
       return;
     }
-    if ((Size() == 0 && device_.IsCUDA()) || (DeviceCanWrite() && device_.IsCUDA())) {
+    if ((old_size == 0 && device_.IsCUDA()) || (DeviceCanWrite() && device_.IsCUDA())) {
       // fast on-device resize
       gpu_access_ = GPUAccess::kWrite;
       SetDevice();
-      auto old_size = data_d_->size();
+      if (old_size == 0) {
+        // A host-side shrink can leave a stale, nonempty device buffer. Discard
+        // its logical contents so resize initializes every newly added element.
+        data_d_->resize(0);
+      }
       data_d_->resize(new_size, std::forward<U>(args)...);
     } else {
       // resize on host
       LazySyncHost(GPUAccess::kNone);
-      auto old_size = data_h_.size();
       data_h_.resize(new_size, std::forward<U>(args)...);
     }
   }
 
   void LazySyncHost(GPUAccess access) {
-    if (HostCanAccess(access)) { return; }
+    if (HostCanAccess(access)) {
+      return;
+    }
     if (HostCanRead()) {
       // data is present, just need to deny access to the device
       gpu_access_ = access;
       return;
     }
     gpu_access_ = access;
-    if (data_h_.size() != data_d_->size()) { data_h_.resize(data_d_->size()); }
+    if (data_h_.size() != data_d_->size()) {
+      data_h_.resize(data_d_->size());
+    }
     SetDevice();
     dh::safe_cuda(cudaMemcpy(data_h_.data(), data_d_->data(), data_d_->size() * sizeof(T),
                              cudaMemcpyDeviceToHost));
   }
 
   void LazySyncDevice(GPUAccess access) {
-    if (DeviceCanAccess(access)) { return; }
+    if (DeviceCanAccess(access)) {
+      return;
+    }
     if (DeviceCanRead()) {
       // deny read to the host
       gpu_access_ = access;
@@ -260,7 +270,9 @@ class HostDeviceVectorImpl {
   }
 
   void LazyResizeDevice(size_t new_size) {
-    if (data_d_ && new_size == data_d_->size()) { return; }
+    if (data_d_ && new_size == data_d_->size()) {
+      return;
+    }
     SetDevice();
     data_d_->resize(new_size);
   }
@@ -279,7 +291,7 @@ class HostDeviceVectorImpl {
   }
 };
 
-template<typename T>
+template <typename T>
 HostDeviceVector<T>::HostDeviceVector(size_t size, T v, DeviceOrd device)
     : impl_(new HostDeviceVectorImpl<T>(size, v, device)) {}
 
@@ -297,7 +309,9 @@ HostDeviceVector<T>::HostDeviceVector(HostDeviceVector<T>&& other)
 
 template <typename T>
 HostDeviceVector<T>& HostDeviceVector<T>::operator=(HostDeviceVector<T>&& other) {
-  if (this == &other) { return *this; }
+  if (this == &other) {
+    return *this;
+  }
 
   std::unique_ptr<HostDeviceVectorImpl<T>> new_impl(
       new HostDeviceVectorImpl<T>(std::move(*other.impl_)));
@@ -313,7 +327,9 @@ HostDeviceVector<T>::~HostDeviceVector() {
 }
 
 template <typename T>
-size_t HostDeviceVector<T>::Size() const { return impl_->Size(); }
+size_t HostDeviceVector<T>::Size() const {
+  return impl_->Size();
+}
 
 template <typename T>
 DeviceOrd HostDeviceVector<T>::Device() const {
@@ -366,7 +382,9 @@ void HostDeviceVector<T>::Extend(HostDeviceVector const& other) {
 }
 
 template <typename T>
-std::vector<T>& HostDeviceVector<T>::HostVector() { return impl_->HostVector(); }
+std::vector<T>& HostDeviceVector<T>::HostVector() {
+  return impl_->HostVector();
+}
 
 template <typename T>
 const std::vector<T>& HostDeviceVector<T>::ConstHostVector() const {
@@ -419,7 +437,7 @@ template class HostDeviceVector<double>;
 template class HostDeviceVector<GradientPair>;
 template class HostDeviceVector<GradientPairPrecise>;
 template class HostDeviceVector<GradientPairInt64>;
-template class HostDeviceVector<std::int32_t>;   // bst_node_t
+template class HostDeviceVector<std::int32_t>;  // bst_node_t
 template class HostDeviceVector<std::uint8_t>;
 template class HostDeviceVector<std::int8_t>;
 template class HostDeviceVector<FeatureType>;

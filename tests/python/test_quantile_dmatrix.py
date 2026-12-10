@@ -11,10 +11,9 @@ from xgboost.testing import (
     make_batches,
     make_batches_sparse,
     make_categorical,
-    make_ltr,
     make_sparse_regression,
 )
-from xgboost.testing.data import check_inf, np_dtypes
+from xgboost.testing.data import check_inf, make_ltr, np_dtypes
 from xgboost.testing.data_iter import run_mixed_sparsity
 from xgboost.testing.quantile_dmatrix import (
     check_categorical_strings,
@@ -63,14 +62,35 @@ class TestQuantileDMatrix:
     def test_categorical_strings(self) -> None:
         check_categorical_strings("cpu")
 
-    def test_error(self):
+    @pytest.mark.parametrize("dtype", ["float32", "float16", "bool", ">f4"])
+    def test_masked_array(self, dtype: str) -> None:
+        data = np.array([[1.0, 2.0], [3.0, 999.0]], dtype=dtype)
+        mask = np.array([[False, False], [False, True]])
+        X = np.ma.array(data, mask=mask)
+        with pytest.raises(ValueError, match="Masked array is not supported"):
+            xgb.QuantileDMatrix(X)
+
+        y: np.ma.MaskedArray = np.ma.array(
+            [1.0, 999.0], mask=[False, True], dtype=dtype
+        )
+        for field in ["label", "weight", "base_margin"]:
+            with pytest.raises(ValueError, match="Masked array is not supported"):
+                xgb.QuantileDMatrix(data, **{field: y})
+
+        unmasked = xgb.QuantileDMatrix(np.ma.array(data))
+        plain = xgb.QuantileDMatrix(data)
+        np.testing.assert_array_equal(
+            unmasked.get_data().toarray(), plain.get_data().toarray()
+        )
+
+    def test_error(self) -> None:
         from sklearn.model_selection import train_test_split
 
         rng = np.random.default_rng(1994)
         X, y = make_categorical(
             n_samples=128, n_features=2, n_categories=3, onehot=False
         )
-        reg = xgb.XGBRegressor(tree_method="hist", enable_categorical=True)
+        reg = xgb.XGBRegressor(tree_method="hist")
         w = rng.uniform(0, 1, size=y.shape[0])
 
         X_train, X_test, y_train, y_test, w_train, w_test = train_test_split(
@@ -157,6 +177,7 @@ class TestQuantileDMatrix:
         from_it = xgb.train(parameters, Xy_it)
 
         X, y, w = it.as_arrays()
+        assert w is not None
         w_it = Xy_it.get_weight()
         np.testing.assert_allclose(w_it, w)
 
@@ -297,13 +318,13 @@ class TestQuantileDMatrix:
         X, y = make_categorical(
             n_samples, n_features, n_categories=13, onehot=False, sparsity=sparsity
         )
-        Xy = xgb.DMatrix(X, y, enable_categorical=True)
+        Xy = xgb.DMatrix(X, y)
 
         booster = xgb.train({"tree_method": "hist"}, Xy)
 
-        Xy = xgb.DMatrix(X, y, enable_categorical=True)
+        Xy = xgb.DMatrix(X, y)
         a = booster.predict(Xy)
-        qXy = xgb.QuantileDMatrix(X, y, enable_categorical=True)
+        qXy = xgb.QuantileDMatrix(X, y)
         b = booster.predict(qXy)
         np.testing.assert_allclose(a, b)
 
@@ -388,11 +409,11 @@ class TestQuantileDMatrix:
         np.testing.assert_allclose(p0, p1)
 
         X, y = make_categorical(128, 16, 5, onehot=False, sparsity=0.9)
-        Xy = xgb.QuantileDMatrix(X, y, enable_categorical=True)
+        Xy = xgb.QuantileDMatrix(X, y)
         booster = xgb.train({}, Xy, num_boost_round=8)
 
         p0 = booster.predict(Xy)
-        Xy = xgb.DMatrix(X, y, enable_categorical=True)
+        Xy = xgb.DMatrix(X, y)
         p1 = booster.predict(Xy)
         np.testing.assert_allclose(p0, p1)
 

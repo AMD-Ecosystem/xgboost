@@ -11,6 +11,8 @@
 
 #include <algorithm>    // for max
 #include <cmath>        // for exp, abs, log, lgamma
+#include <cstdint>      // for uint32_t
+#include <cstring>      // for memcpy
 #include <limits>       // for numeric_limits
 #include <type_traits>  // for is_floating_point_v, conditional, is_signed, is_same, declval
 #include <utility>      // for pair
@@ -86,6 +88,21 @@ XGBOOST_DEVICE void Softmax(Iterator start, Iterator end) {
   }
 }
 
+/** @brief softplus \f$ln(1 + e^x)\f$ */
+template <typename F>
+XGBOOST_DEVICE std::enable_if_t<std::is_floating_point_v<F>, F> SoftPlus(F x) {
+  if (x > 0.0) {
+    return x + std::log1p(std::exp(-x));
+  }
+  return std::log1p(std::exp(x));
+}
+
+template <typename F>
+XGBOOST_DEVICE std::enable_if_t<std::is_floating_point_v<F>, F> SoftPlusInv(F x) {
+  x = std::max(x, kRtEps);
+  return x + std::log(-std::expm1(-x));
+}
+
 /*!
  * \brief Find the maximum iterator within the iterators
  * \param begin The beginning iterator.
@@ -143,21 +160,25 @@ XGBOOST_DEVICE typename std::enable_if_t<std::numeric_limits<T>::is_integer, boo
   return false;
 }
 
-#if XGBOOST_STRICT_R_MODE && !defined(__CUDA_ARCH__) && !defined(__HIPCC__)
-
-bool CheckNAN(double v);
-
-#else
-
 XGBOOST_DEVICE bool inline CheckNAN(float x) {
 #if defined(__CUDA_ARCH__)
   return isnan(x);
 #elif defined(__HIPCC__)
   return __builtin_isnan(x);
+#elif defined(_MSC_VER)
+  std::uint32_t bits;
+  std::memcpy(&bits, &x, sizeof(bits));
+  return (bits & 0x7fffffffu) > 0x7f800000u;
 #else
   return std::isnan(x);
 #endif  // defined(__CUDA_ARCH__) || defined(__HIPCC__)
 }
+
+#if XGBOOST_STRICT_R_MODE && !defined(__CUDA_ARCH__) && !defined(__HIPCC__)
+
+bool CheckNAN(double v);
+
+#else
 
 XGBOOST_DEVICE bool inline CheckNAN(double x) {
 #if defined(__CUDA_ARCH__)

@@ -1,6 +1,5 @@
 import json
-import os
-import tempfile
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -33,7 +32,7 @@ class TestModels:
         ) / float(len(preds))
         assert err < 0.2
 
-    def test_dart(self):
+    def test_dart(self, tmp_path: Path) -> None:
         dtrain, dtest = tm.load_agaricus(__file__)
         param = {
             "max_depth": 5,
@@ -55,17 +54,15 @@ class TestModels:
         # error must be smaller than 10%
         assert err < 0.1
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            dtest_path = os.path.join(tmpdir, "dtest.dmatrix")
-            model_path = os.path.join(tmpdir, "xgboost.model.dart.ubj")
-            # save dmatrix into binary buffer
-            dtest.save_binary(dtest_path)
-            model_path = model_path
-            # save model
-            bst.save_model(model_path)
-            # load model and data in
-            bst2 = xgb.Booster(params=param, model_file=model_path)
-            dtest2 = xgb.DMatrix(dtest_path)
+        dtest_path = tmp_path / "dtest.dmatrix"
+        model_path = tmp_path / "xgboost.model.dart.ubj"
+        # save dmatrix into binary buffer
+        dtest.save_binary(dtest_path)
+        # save model
+        bst.save_model(model_path)
+        # load model and data in
+        bst2 = xgb.Booster(params=param, model_file=model_path)
+        dtest2 = xgb.DMatrix(dtest_path)
 
         preds2 = bst2.predict(dtest2, iteration_range=(0, num_round))
 
@@ -74,7 +71,7 @@ class TestModels:
 
         def my_logloss(preds, dtrain):
             labels = dtrain.get_label()
-            return "logloss", np.sum(np.log(np.where(labels, preds, 1 - preds)))
+            return "custom_logloss", np.sum(np.log(np.where(labels, preds, 1 - preds)))
 
         # check whether custom evaluation metrics work
         bst = xgb.train(
@@ -173,6 +170,17 @@ class TestModels:
         assert len(evals_result["eval"]) == 3
         assert set(evals_result["eval"].keys()) == {"auc", "error", "logloss"}
 
+    def test_set_param_batch(self) -> None:
+        dtrain, _ = tm.load_agaricus(__file__)
+        booster = xgb.Booster(cache=[dtrain])
+
+        booster.set_param([("eval_metric", "mae"), ("eval_metric", "rmse")])
+        config = json.loads(booster.save_config())
+        assert len(config["learner"]["metrics"]) == 2
+
+        with pytest.raises(xgb.core.XGBoostError, match="Invalid Input"):
+            booster.set_param({"tree_method": "prune", "process_type": "default"})
+
     def test_fpreproc(self):
         param = {"max_depth": 2, "eta": 1, "objective": "binary:logistic"}
         num_round = 2
@@ -208,26 +216,25 @@ class TestModels:
             show_stdv=False,
         )
 
-    def test_prediction_cache(self) -> None:
+    def test_prediction_cache(self, tmp_path: Path) -> None:
         X, y = tm.make_sparse_regression(512, 4, 0.5, as_dense=False)
         Xy = xgb.DMatrix(X, y)
         param = {"max_depth": 8}
         booster = xgb.train(param, Xy, num_boost_round=1)
-        with tempfile.TemporaryDirectory() as tmpdir:
-            path = os.path.join(tmpdir, "model.json")
-            booster.save_model(path)
+        path = tmp_path / "model.json"
+        booster.save_model(path)
 
-            predt_0 = booster.predict(Xy)
+        predt_0 = booster.predict(Xy)
 
-            param["max_depth"] = 2
+        param["max_depth"] = 2
 
-            booster = xgb.train(param, Xy, num_boost_round=1)
-            predt_1 = booster.predict(Xy)
-            assert not np.isclose(predt_0, predt_1).all()
+        booster = xgb.train(param, Xy, num_boost_round=1)
+        predt_1 = booster.predict(Xy)
+        assert not np.isclose(predt_0, predt_1).all()
 
-            booster.load_model(path)
-            predt_2 = booster.predict(Xy)
-            np.testing.assert_allclose(predt_0, predt_2)
+        booster.load_model(path)
+        predt_2 = booster.predict(Xy)
+        np.testing.assert_allclose(predt_0, predt_2)
 
     def test_feature_names_validation(self):
         X = np.random.random((10, 3))
@@ -298,6 +305,29 @@ class TestModels:
         sliced_trees = sliced_trees // 2
         sliced = booster[beg:end:2]
         assert sliced_trees == len(sliced.get_dump())
+
+        def tree_weights(bst: xgb.Booster) -> list:
+            model = json.loads(bst.save_raw(raw_format="json"))
+            return model["learner"]["gradient_booster"]["model"].get("weight_drop", [])
+
+        weights = tree_weights(booster)
+        model = json.loads(booster.save_raw(raw_format="json"))
+        indptr = model["learner"]["gradient_booster"]["model"]["iteration_indptr"]
+
+        # The stop does not have to line up with the step, same as a Python sequence.
+        for partial in (
+            slice(3, 6, 2),
+            slice(1, None, 2),
+            slice(0, 2, 3),
+            slice(1, 2, 2**31 - 1),
+        ):
+            rounds = range(num_boost_round)[partial]
+            sliced = booster[partial]
+            assert sliced.num_boosted_rounds() == len(rounds)
+            assert sliced.get_dump() == sum((booster[i].get_dump() for i in rounds), [])
+            assert tree_weights(sliced) == sum(
+                (weights[indptr[i] : indptr[i + 1]] for i in rounds), []
+            )
 
         sliced = booster[beg:]
         sliced_trees = (num_boost_round - beg) * num_parallel_tree * num_classes
@@ -387,17 +417,17 @@ class TestModels:
         num_parallel_tree = 4
         num_boost_round = 16
         total_trees = num_parallel_tree * num_classes * num_boost_round
-        booster = xgb.train(
-            {
-                "num_parallel_tree": num_parallel_tree,
-                "subsample": 0.5,
-                "num_class": num_classes,
-                "booster": booster_name,
-                "objective": "multi:softprob",
-            },
-            num_boost_round=num_boost_round,
-            dtrain=dtrain,
-        )
+        params = {
+            "num_parallel_tree": num_parallel_tree,
+            "subsample": 0.5,
+            "num_class": num_classes,
+            "booster": booster_name,
+            "objective": "multi:softprob",
+        }
+        if booster_name == "dart":
+            # Drop a tree every round so that the tree weights are not all 1.
+            params["one_drop"] = 1
+        booster = xgb.train(params, num_boost_round=num_boost_round, dtrain=dtrain)
         booster.feature_types = ["q"] * X.shape[1]
 
         assert len(booster.get_dump()) == total_trees
@@ -416,7 +446,7 @@ class TestModels:
 
     @pytest.mark.skipif(**tm.no_pandas())
     @pytest.mark.parametrize("ext", ["json", "ubj"])
-    def test_feature_info(self, ext: str) -> None:
+    def test_feature_info(self, ext: str, tmp_path: Path) -> None:
         import pandas as pd
 
         # make data
@@ -440,14 +470,13 @@ class TestModels:
         assert booster.feature_names == feature_names
         assert booster.feature_types == Xy.feature_types
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            path = tmpdir + f"model.{ext}"
-            booster.save_model(path)
-            booster = xgb.Booster()
-            booster.load_model(path)
+        path = tmp_path / f"model.{ext}"
+        booster.save_model(path)
+        booster = xgb.Booster()
+        booster.load_model(path)
 
-            assert booster.feature_names == Xy.feature_names
-            assert booster.feature_types == Xy.feature_types
+        assert booster.feature_names == Xy.feature_names
+        assert booster.feature_types == Xy.feature_types
 
         # Test with numpy, no feature info is set
         Xy = xgb.DMatrix(X, y)
@@ -464,9 +493,8 @@ class TestModels:
 
         assert booster.feature_names == fns
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            path = os.path.join(tmpdir, f"model.{ext}")
-            booster.save_model(path)
+        path = tmp_path / f"model2.{ext}"
+        booster.save_model(path)
 
-            booster = xgb.Booster(model_file=path)
-            assert booster.feature_names == fns
+        booster = xgb.Booster(model_file=path)
+        assert booster.feature_names == fns

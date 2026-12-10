@@ -3,30 +3,41 @@
 # pylint: disable=too-many-positional-arguments,missing-function-docstring
 from typing import Any, Callable, Dict, Optional
 
+import numpy as np
 import pytest
 from hypothesis import given, note, settings, strategies
-from xgboost import config_context
+
+import xgboost as xgb
+from xgboost import build_info, config_context
 from xgboost import testing as tm
 from xgboost.testing.multi_target import (
     all_reg_objectives,
+    check_categorical_mixed,
     run_absolute_error,
     run_column_sampling,
     run_deterministic,
     run_eta,
+    run_expectile_loss,
     run_feature_importance_strategy_compare,
     run_gradient_based_sampling_accuracy,
     run_grow_policy,
     run_mixed_strategy,
+    run_multi_projection_ratio_gamma,
+    run_multi_projection_ratio_leaves,
     run_multiclass,
     run_multilabel,
     run_quantile_loss,
-    run_reduced_grad,
     run_subsample,
     run_with_iter,
 )
 from xgboost.testing.params import hist_parameter_strategy
 from xgboost.testing.updater import check_quantile_loss_rf, train_result
 from xgboost.testing.utils import Device
+
+
+@pytest.mark.skipif(**tm.no_pandas())
+def test_categorical_mixed() -> None:
+    check_categorical_mixed("cuda")
 
 
 @pytest.mark.parametrize("learning_rate", [1.0, None])
@@ -44,6 +55,10 @@ def test_quantile_loss(weighted: bool) -> None:
     run_quantile_loss("cuda", weighted)
 
 
+def test_expectile_loss() -> None:
+    run_expectile_loss("cuda")
+
+
 @pytest.mark.parametrize("multi_strategy", ["multi_output_tree", "one_output_per_tree"])
 def test_quantile_loss_rf(multi_strategy: str) -> None:
     check_quantile_loss_rf("cuda", "hist", multi_strategy)
@@ -51,25 +66,88 @@ def test_quantile_loss_rf(multi_strategy: str) -> None:
         check_quantile_loss_rf("cuda", "approx", multi_strategy)
 
 
+def test_shap_multi_output_tree() -> None:
+    X = np.array(
+        [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0], [2.0, 1.0], [1.0, 2.0]],
+        dtype=np.float32,
+    )
+    y = np.stack([X[:, 0] + 2 * X[:, 1], -X[:, 0] + 0.5 * X[:, 1]], axis=1)
+    Xy = xgb.DMatrix(X, y)
+
+    booster = xgb.train(
+        {
+            "device": "cuda",
+            "tree_method": "hist",
+            "max_depth": 2,
+            "num_target": 2,
+            "multi_strategy": "multi_output_tree",
+            "objective": "reg:squarederror",
+        },
+        Xy,
+        num_boost_round=3,
+    )
+
+    margin = booster.predict(Xy, output_margin=True, strict_shape=True)
+    contribs = booster.predict(Xy, pred_contribs=True, strict_shape=True)
+    interactions = booster.predict(Xy, pred_interactions=True, strict_shape=True)
+
+    assert margin.shape == (X.shape[0], y.shape[1])
+    assert contribs.shape == (X.shape[0], y.shape[1], X.shape[1] + 1)
+    assert interactions.shape == (
+        X.shape[0],
+        y.shape[1],
+        X.shape[1] + 1,
+        X.shape[1] + 1,
+    )
+    np.testing.assert_allclose(contribs.sum(axis=2), margin, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(
+        interactions.sum(axis=(2, 3)), margin, rtol=1e-4, atol=1e-4
+    )
+
+
 def test_absolute_error() -> None:
     run_absolute_error("cuda")
 
 
-def test_reduced_grad() -> None:
-    run_reduced_grad("cuda")
+@pytest.mark.parametrize(
+    "ratio,custom",
+    [
+        (1 / 6, False),
+        (0.5, False),
+        (0.5, True),
+        (np.nextafter(np.float32(1), np.float32(0)), False),
+    ],
+)
+def test_multi_projection_ratio_leaves(ratio: float, custom: bool) -> None:
+    run_multi_projection_ratio_leaves("cuda", ratio, custom)
+
+
+@pytest.mark.parametrize("sampling_method", ["uniform", "gradient_based"])
+@pytest.mark.parametrize("model_format", ["raw", "booster", "pickle"])
+def test_deterministic(sampling_method: str, model_format: str) -> None:
+    run_deterministic("cuda", sampling_method, model_format)
+
+
+# Cover bypass, minimum dimension, and rounding across both driver policies.
+@pytest.mark.parametrize(
+    "ratio,grow_policy",
+    [(1.0, "depthwise"), (0.2, "depthwise"), (0.5, "lossguide"), (1.0, "lossguide")],
+)
+def test_multi_projection_ratio_gamma(ratio: float, grow_policy: str) -> None:
+    run_multi_projection_ratio_gamma("cuda", ratio, grow_policy)
 
 
 def test_with_iter() -> None:
-    with config_context(use_rmm=True):
-        run_with_iter("cuda")
+    if build_info().get("USE_RMM", False) is True:
+        with config_context(use_rmm=True):
+            run_with_iter("cuda")
+    else:
+        with config_context(use_cuda_async_pool=True):
+            run_with_iter("cuda")
 
 
 def test_eta() -> None:
     run_eta("cuda")
-
-
-def test_deterministic() -> None:
-    run_deterministic("cuda")
 
 
 def test_column_sampling() -> None:
@@ -81,8 +159,9 @@ def test_grow_policy(grow_policy: str) -> None:
     run_grow_policy("cuda", grow_policy)
 
 
-def test_mixed_strategy() -> None:
-    run_mixed_strategy("cuda")
+@pytest.mark.parametrize("use_dart", [False, True], ids=["gbtree", "dart"])
+def test_mixed_strategy(use_dart: bool) -> None:
+    run_mixed_strategy("cuda", use_dart)
 
 
 def test_feature_importance_strategy_compare() -> None:

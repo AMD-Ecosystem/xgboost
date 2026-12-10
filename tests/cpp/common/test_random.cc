@@ -1,7 +1,11 @@
 /**
- * Copyright 2018-2025, XGBoost Contributors
+ * Copyright 2018-2026, XGBoost Contributors
  */
+#include <string>
+#include <vector>
+
 #include "../../../src/common/random.h"
+#include "../../../src/common/threading_utils.h"
 #include "../helpers.h"
 #include "gtest/gtest.h"
 #include "xgboost/context.h"  // for Context
@@ -10,46 +14,46 @@ namespace xgboost::common {
 namespace {
 void TestBasic(Context const* ctx) {
   int n = 128;
-  ColumnSampler cs{1u};
+  ColumnSampler cs;
   HostDeviceVector<float> feature_weights;
 
   // No node sampling
   cs.Init(ctx, n, feature_weights, 1.0f, 0.5f, 0.5f);
-  auto set0 = cs.GetFeatureSet(0);
+  auto set0 = cs.GetFeatureSet(ctx, 0);
   ASSERT_EQ(set0->Size(), 32);
 
-  auto set1 = cs.GetFeatureSet(0);
+  auto set1 = cs.GetFeatureSet(ctx, 0);
 
   ASSERT_EQ(set0->HostVector(), set1->HostVector());
 
-  auto set2 = cs.GetFeatureSet(1);
+  auto set2 = cs.GetFeatureSet(ctx, 1);
   ASSERT_NE(set1->HostVector(), set2->HostVector());
   ASSERT_EQ(set2->Size(), 32);
 
   // Node sampling
   cs.Init(ctx, n, feature_weights, 0.5f, 1.0f, 0.5f);
-  auto set3 = cs.GetFeatureSet(0);
+  auto set3 = cs.GetFeatureSet(ctx, 0);
   ASSERT_EQ(set3->Size(), 32);
 
-  auto set4 = cs.GetFeatureSet(0);
+  auto set4 = cs.GetFeatureSet(ctx, 0);
 
   ASSERT_NE(set3->HostVector(), set4->HostVector());
   ASSERT_EQ(set4->Size(), 32);
 
   // No level or node sampling, should be the same at different depth
   cs.Init(ctx, n, feature_weights, 1.0f, 1.0f, 0.5f);
-  ASSERT_EQ(cs.GetFeatureSet(0)->HostVector(), cs.GetFeatureSet(1)->HostVector());
+  ASSERT_EQ(cs.GetFeatureSet(ctx, 0)->HostVector(), cs.GetFeatureSet(ctx, 1)->HostVector());
 
   cs.Init(ctx, n, feature_weights, 1.0f, 1.0f, 1.0f);
-  auto set5 = cs.GetFeatureSet(0);
+  auto set5 = cs.GetFeatureSet(ctx, 0);
   ASSERT_EQ(set5->Size(), n);
   cs.Init(ctx, n, feature_weights, 1.0f, 1.0f, 1.0f);
-  auto set6 = cs.GetFeatureSet(0);
+  auto set6 = cs.GetFeatureSet(ctx, 0);
   ASSERT_EQ(set5->HostVector(), set6->HostVector());
 
   // Should always be a minimum of one feature
   cs.Init(ctx, n, feature_weights, 1e-16f, 1e-16f, 1e-16f);
-  ASSERT_EQ(cs.GetFeatureSet(0)->Size(), 1);
+  ASSERT_EQ(cs.GetFeatureSet(ctx, 0)->Size(), 1);
 }
 }  // namespace
 
@@ -65,39 +69,28 @@ TEST(ColumnSampler, GPUTest) {
 }
 #endif  // defined(XGBOOST_USE_CUDA)
 
-// Test if different threads using the same seed produce the same result
+// Test if different threads using the same seed produce the same result.
+// Each thread gets its own Context (since ctx->Rng() is not thread-safe) with the same
+// seed. All threads should produce identical column samples.
 TEST(ColumnSampler, ThreadSynchronisation) {
-  Context ctx;
-  // NOLINTBEGIN(clang-analyzer-deadcode.DeadStores)
-#if defined(__linux__)
-  std::int64_t const n_threads = std::thread::hardware_concurrency() * 128;
-#else
-  std::int64_t const n_threads = std::thread::hardware_concurrency();
-#endif
-  // NOLINTEND(clang-analyzer-deadcode.DeadStores)
-  int n = 128;
-  size_t iterations = 10;
-  size_t levels = 5;
-  std::vector<bst_feature_t> reference_result;
-  HostDeviceVector<float> feature_weights;
-  bool success = true; // Cannot use google test asserts in multithreaded region
-#pragma omp parallel num_threads(n_threads)
-  {
-    for (auto j = 0ull; j < iterations; j++) {
-      ColumnSampler cs(j);
-      cs.Init(&ctx, n, feature_weights, 0.5f, 0.5f, 0.5f);
-      for (auto level = 0ull; level < levels; level++) {
-        auto result = cs.GetFeatureSet(level)->ConstHostVector();
-#pragma omp single
-        { reference_result = result; }
-        if (result != reference_result) {
-          success = false;
-        }
-#pragma omp barrier
-      }
+  auto sample = [](int seed) {
+    Context ctx;
+    ctx.Init({{"seed", std::to_string(seed)}});
+    ColumnSampler cs;
+    HostDeviceVector<float> feature_weights;
+    cs.Init(&ctx, 128, feature_weights, 0.5f, 0.5f, 0.5f);
+    std::vector<std::vector<bst_feature_t>> result;
+    for (int level = 0; level < 5; ++level) {
+      result.push_back(cs.GetFeatureSet(&ctx, level)->ConstHostVector());
     }
+    return result;
+  };
+  Context ctx;
+  ctx.Init({{"nthread", "4"}});
+  for (int seed = 0; seed < 10; ++seed) {
+    auto const expected = sample(seed);
+    ParallelFor(16, ctx.Threads(), [&](auto) { EXPECT_EQ(sample(seed), expected); });
   }
-  ASSERT_TRUE(success);
 }
 
 namespace {
@@ -106,9 +99,9 @@ void TestWeightedSampling(Context const* ctx) {
     HostDeviceVector<float> feature_weights(2);
     feature_weights.HostVector()[0] = std::abs(first - 1.0f);
     feature_weights.HostVector()[1] = first - 0.0f;
-    ColumnSampler cs{0};
+    ColumnSampler cs;
     cs.Init(ctx, 2, feature_weights, 1.0, 1.0, 0.5);
-    auto feature_sets = cs.GetFeatureSet(0);
+    auto feature_sets = cs.GetFeatureSet(ctx, 0);
     auto const& h_feat_set = feature_sets->HostVector();
     ASSERT_EQ(h_feat_set.size(), 1);
     ASSERT_EQ(h_feat_set[0], first - 0);
@@ -123,13 +116,13 @@ void TestWeightedSampling(Context const* ctx) {
   SimpleRealUniformDistribution<float> dist(.0f, 12.0f);
   std::generate(feature_weights.HostVector().begin(), feature_weights.HostVector().end(),
                 [&]() { return dist(&rng); });
-  ColumnSampler cs{0};
+  ColumnSampler cs;
   cs.Init(ctx, kCols, feature_weights, 0.5f, 1.0f, 1.0f);
   std::vector<bst_feature_t> features(kCols);
   std::iota(features.begin(), features.end(), 0);
   std::vector<float> freq(kCols, 0);
   for (size_t i = 0; i < 1024; ++i) {
-    auto fset = cs.GetFeatureSet(0);
+    auto fset = cs.GetFeatureSet(ctx, 0);
     ASSERT_EQ(kCols * 0.5, fset->Size());
     auto const& h_fset = fset->HostVector();
     for (auto f : h_fset) {
@@ -173,13 +166,13 @@ void TestWeightedMultiSampling(Context const* ctx) {
   for (size_t i = 0; i < h_feature_weights.size(); ++i) {
     h_feature_weights[i] = i;
   }
-  ColumnSampler cs{0};
+  ColumnSampler cs;
   float bytree{0.5}, bylevel{0.5}, bynode{0.5};
   cs.Init(ctx, h_feature_weights.size(), feature_weights, bytree, bylevel, bynode);
-  auto feature_set = cs.GetFeatureSet(0);
+  auto feature_set = cs.GetFeatureSet(ctx, 0);
   size_t n_sampled = kCols * bytree * bylevel * bynode;
   ASSERT_EQ(feature_set->Size(), n_sampled);
-  feature_set = cs.GetFeatureSet(1);
+  feature_set = cs.GetFeatureSet(ctx, 1);
   ASSERT_EQ(feature_set->Size(), n_sampled);
 }
 }  // namespace

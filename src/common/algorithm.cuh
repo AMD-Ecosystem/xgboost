@@ -4,43 +4,54 @@
 #ifndef XGBOOST_COMMON_ALGORITHM_CUH_
 #define XGBOOST_COMMON_ALGORITHM_CUH_
 
-#include <thrust/copy.h>                         // for copy
-#include <thrust/iterator/counting_iterator.h>   // for make_counting_iterator
-#include <thrust/sort.h>                         // for stable_sort_by_key
-#include <thrust/tuple.h>                        // for tuple, get
+#include <thrust/copy.h>                        // for copy
+#include <thrust/sort.h>                        // for stable_sort_by_key
 
-#include <cstddef>      // size_t
-#include <cstdint>      // int32_t
-
+#include <cstddef>                                      // size_t
+#include <cstdint>                                      // int32_t
 #if defined(XGBOOST_USE_CUDA)
-#include <cub/cub.cuh>  // DispatchSegmentedRadixSort,NullType,DoubleBuffer
+#include <cub/device/device_run_length_encode.cuh>      // for DeviceRunLengthEncode
+#include <cub/device/device_radix_sort.cuh>             // for DeviceRadixSort
+#include <cub/device/device_scan.cuh>                   // for DeviceScan
+#include <cub/device/device_segmented_radix_sort.cuh>   // for DeviceSegmentedRadixSort
+#include <cub/device/dispatch/dispatch_radix_sort.cuh>  // for DispatchSegmentedRadixSort
+#include <cub/device/device_segmented_reduce.cuh>       // for DeviceSegmentedReduce
+#include <cub/util_type.cuh>                            // for NullType, DoubleBuffer
+#include <cuda/std/tuple>                               // for tuple
 #elif defined(XGBOOST_USE_HIP)
-#include <hipcub/hipcub.hpp>
-#endif
+#include <thrust/tuple.h>  // for tuple
 
-#include <iterator>     // distance
-#include <limits>       // numeric_limits
-#include <type_traits>  // conditional_t,remove_const_t
+#include <hipcub/hipcub.hpp>  // for DeviceRadixSort, DeviceSegmentedRadixSort, DeviceScan, ...
+#endif  // defined(XGBOOST_USE_CUDA)
+#include <functional>                                   // for plus, logical_and
+#include <iterator>                                     // for distance
+#include <limits>                                       // for numeric_limits
+#include <type_traits>                                  // for conditional_t,remove_const_t
 
 #include "common.h"            // safe_cuda
 #include "cuda_context.cuh"    // CUDAContext
+#include "cuda_stream.h"       // for StreamRef
 #include "device_helpers.cuh"  // TemporaryArray,SegmentId,LaunchN,Iota
 #include "device_vector.cuh"   // for device_vector
 #include "xgboost/base.h"      // XGBOOST_DEVICE
 #include "xgboost/context.h"   // Context
-#include "xgboost/linalg.h"    // for VectorView
 #include "xgboost/logging.h"   // CHECK
 #include "xgboost/span.h"      // Span,byte
 
 namespace xgboost::common {
 namespace detail {
+#if defined(XGBOOST_USE_HIP)
+namespace tuple_ns = ::thrust;  // libcu++ is not available with ROCm.
+#else
+namespace tuple_ns = ::cuda::std;
+#endif  // defined(XGBOOST_USE_HIP)
 
 #if CUB_VERSION >= 300000
-  constexpr auto kCubSortOrderAscending = cub::SortOrder::Ascending;
-  constexpr auto kCubSortOrderDescending = cub::SortOrder::Descending;
+constexpr auto kCubSortOrderAscending = cub::SortOrder::Ascending;
+constexpr auto kCubSortOrderDescending = cub::SortOrder::Descending;
 #else
-  constexpr bool kCubSortOrderAscending = false;
-  constexpr bool kCubSortOrderDescending = true;
+constexpr bool kCubSortOrderAscending = false;
+constexpr bool kCubSortOrderDescending = true;
 #endif
 
 // Wrapper around cub sort to define is_decending
@@ -48,38 +59,59 @@ template <bool IS_DESCENDING, typename KeyT, typename BeginOffsetIteratorT,
           typename EndOffsetIteratorT>
 static void DeviceSegmentedRadixSortKeys(CUDAContext const *ctx, void *d_temp_storage,
                                          std::size_t &temp_storage_bytes,  // NOLINT
-                                         const KeyT *d_keys_in, KeyT *d_keys_out, int num_items,
+                                         const KeyT *d_keys_in, KeyT *d_keys_out,
+                                         std::size_t num_items,
                                          int num_segments, BeginOffsetIteratorT d_begin_offsets,
                                          EndOffsetIteratorT d_end_offsets, int begin_bit = 0,
                                          int end_bit = sizeof(KeyT) * 8,
                                          bool debug_synchronous = false) {
+// Assumption: d_keys_in and d_keys_out may be the same (to support in-place sort)
+
+#if CUB_VERSION >= 300100 || defined(XGBOOST_USE_HIP)
+  // The public API requires non-overlapping input and output. Copy the input when
+  // sorting in place; writing directly to the original buffer also preserves gaps
+  // between segments.
+  dh::TemporaryArray<KeyT> input(d_keys_in == d_keys_out ? num_items : 0);
+  if (input.size() != 0) {
+    if (d_temp_storage) {
+      dh::safe_cuda(cudaMemcpyAsync(input.data().get(), d_keys_in, num_items * sizeof(KeyT),
+                                   cudaMemcpyDeviceToDevice, ctx->Stream()));
+    }
+    d_keys_in = input.data().get();
+  }
+  if (IS_DESCENDING) {
+    dh::safe_cuda(cub::DeviceSegmentedRadixSort::SortKeysDescending(
+        d_temp_storage, temp_storage_bytes, d_keys_in, d_keys_out, num_items, num_segments,
+        d_begin_offsets, d_end_offsets, begin_bit, end_bit, ctx->Stream()));
+  } else {
+    dh::safe_cuda(cub::DeviceSegmentedRadixSort::SortKeys(
+        d_temp_storage, temp_storage_bytes, d_keys_in, d_keys_out, num_items, num_segments,
+        d_begin_offsets, d_end_offsets, begin_bit, end_bit, ctx->Stream()));
+  }
+  if (debug_synchronous && d_temp_storage) {
+    dh::safe_cuda(cudaStreamSynchronize(ctx->Stream()));
+  }
+#else  // CUB_VERSION >= 300100
+  // The static Dispatch() method of cub::DispatchSegmentedRadixSort takes in 32-bit int for
+  // num_items parameter.
   using OffsetT = int;
+  CHECK_LE(num_items, static_cast<std::size_t>(std::numeric_limits<OffsetT>::max()));
 
   // Null value type
-#if defined(XGBOOST_USE_CUDA)
   cub::DoubleBuffer<KeyT> d_keys(const_cast<KeyT *>(d_keys_in), d_keys_out);
   cub::DoubleBuffer<cub::NullType> d_values;
 
   constexpr auto kCubSortOrder = IS_DESCENDING ? kCubSortOrderDescending : kCubSortOrderAscending;
-  dh::safe_cuda((cub::DispatchSegmentedRadixSort<
-                 kCubSortOrder, KeyT, cub::NullType, BeginOffsetIteratorT, EndOffsetIteratorT,
-                 OffsetT>::Dispatch(d_temp_storage, temp_storage_bytes, d_keys, d_values, num_items,
-                                    num_segments, d_begin_offsets, d_end_offsets, begin_bit,
-                                    end_bit, false, ctx->Stream(), debug_synchronous)));
-#elif defined(XGBOOST_USE_HIP)
-  if (IS_DESCENDING) {
-      rocprim::segmented_radix_sort_pairs_desc<KeyT, cub::NullType, BeginOffsetIteratorT>(d_temp_storage,
-              temp_storage_bytes, d_keys_in, d_keys_out, nullptr, nullptr, num_items,
-              num_segments, d_begin_offsets, d_end_offsets,
-              begin_bit, end_bit, ctx->Stream(), debug_synchronous);
+  using DispatchT = cub::DispatchSegmentedRadixSort<kCubSortOrder, KeyT, cub::NullType,
+                                                   BeginOffsetIteratorT, EndOffsetIteratorT,
+                                                   OffsetT>;
+  dh::safe_cuda(DispatchT::Dispatch(d_temp_storage, temp_storage_bytes, d_keys, d_values, num_items,
+                                   num_segments, d_begin_offsets, d_end_offsets, begin_bit,
+                                   end_bit, false, ctx->Stream()));
+  if (debug_synchronous && d_temp_storage) {
+    dh::safe_cuda(cudaStreamSynchronize(ctx->Stream()));
   }
-  else {
-      rocprim::segmented_radix_sort_pairs<KeyT, cub::NullType, BeginOffsetIteratorT>(d_temp_storage,
-              temp_storage_bytes, d_keys_in, d_keys_out, nullptr, nullptr, num_items,
-              num_segments, d_begin_offsets, d_end_offsets,
-              begin_bit, end_bit, ctx->Stream(), debug_synchronous);
-  }
-#endif
+#endif  // CUB_VERSION >= 300100
 }
 
 // Wrapper around cub sort for easier `descending` sort.
@@ -91,12 +123,22 @@ void DeviceSegmentedRadixSortPair(void *d_temp_storage,
                                   const ValueT *d_values_in, ValueT *d_values_out,
                                   std::size_t num_items, std::size_t num_segments,
                                   BeginOffsetIteratorT d_begin_offsets,
-                                  EndOffsetIteratorT d_end_offsets, dh::CUDAStreamView stream,
+                                  EndOffsetIteratorT d_end_offsets, curt::StreamRef stream,
                                   int begin_bit = 0, int end_bit = sizeof(KeyT) * 8) {
-#if defined(XGBOOST_USE_CUDA)
+// Assumption: d_keys_in and d_keys_out have no overlap.
+#if CUB_VERSION >= 300100 || defined(XGBOOST_USE_HIP)
+  if (descending) {
+    dh::safe_cuda(cub::DeviceSegmentedRadixSort::SortPairsDescending(
+        d_temp_storage, temp_storage_bytes, d_keys_in, d_keys_out, d_values_in, d_values_out,
+        num_items, num_segments, d_begin_offsets, d_end_offsets, begin_bit, end_bit, stream));
+  } else {
+    dh::safe_cuda(cub::DeviceSegmentedRadixSort::SortPairs(
+        d_temp_storage, temp_storage_bytes, d_keys_in, d_keys_out, d_values_in, d_values_out,
+        num_items, num_segments, d_begin_offsets, d_end_offsets, begin_bit, end_bit, stream));
+  }
+#else  // CUB_VERSION >= 300100
   cub::DoubleBuffer<KeyT> d_keys(const_cast<KeyT *>(d_keys_in), d_keys_out);
   cub::DoubleBuffer<ValueT> d_values(const_cast<ValueT *>(d_values_in), d_values_out);
-
   // In old version of cub, num_items in dispatch is also int32_t, no way to change.
   using OffsetT = std::conditional_t<dh::BuildWithCUDACub() && dh::HasThrustMinorVer<13>(),
                                      std::size_t, std::int32_t>;
@@ -104,38 +146,12 @@ void DeviceSegmentedRadixSortPair(void *d_temp_storage,
   // For Thrust >= 1.12 or CUDA >= 11.4, we require system cub installation
 
   constexpr auto kCubSortOrder = descending ? kCubSortOrderDescending : kCubSortOrderAscending;
-#if THRUST_MAJOR_VERSION >= 2
   dh::safe_cuda((cub::DispatchSegmentedRadixSort<
                  kCubSortOrder, KeyT, ValueT, BeginOffsetIteratorT, EndOffsetIteratorT,
                  OffsetT>::Dispatch(d_temp_storage, temp_storage_bytes, d_keys, d_values, num_items,
                                     num_segments, d_begin_offsets, d_end_offsets, begin_bit,
                                     end_bit, false, stream)));
-#elif (THRUST_MAJOR_VERSION == 1 && THRUST_MINOR_VERSION >= 13)
-  dh::safe_cuda((cub::DispatchSegmentedRadixSort<
-                 kCubSortOrder, KeyT, ValueT, BeginOffsetIteratorT, EndOffsetIteratorT,
-                 OffsetT>::Dispatch(d_temp_storage, temp_storage_bytes, d_keys, d_values, num_items,
-                                    num_segments, d_begin_offsets, d_end_offsets, begin_bit,
-                                    end_bit, false, stream, false)));
-#else
-  dh::safe_cuda(
-      (cub::DispatchSegmentedRadixSort<kCubSortOrder, KeyT, ValueT, BeginOffsetIteratorT,
-                                       OffsetT>::Dispatch(d_temp_storage, temp_storage_bytes,
-                                                          d_keys, d_values, num_items, num_segments,
-                                                          d_begin_offsets, d_end_offsets, begin_bit,
-                                                          end_bit, false, stream, false)));
-#endif
-#elif defined(XGBOOST_USE_HIP)
-  if (descending) {
-      rocprim::segmented_radix_sort_pairs_desc(d_temp_storage, temp_storage_bytes, d_keys_in, d_keys_out,
-              d_values_in, d_values_out, num_items, num_segments,
-              d_begin_offsets, d_end_offsets, begin_bit, end_bit, stream, false);
-  }
-  else {
-      rocprim::segmented_radix_sort_pairs(d_temp_storage, temp_storage_bytes, d_keys_in, d_keys_out,
-              d_values_in, d_values_out, num_items, num_segments, d_begin_offsets, d_end_offsets,
-              begin_bit, end_bit, stream, false);
-  }
-#endif
+#endif  // CUB_VERSION >= 300100
 }
 }  // namespace detail
 
@@ -210,34 +226,34 @@ template <typename SegIt, typename ValIt>
 void SegmentedArgMergeSort(Context const *ctx, SegIt seg_begin, SegIt seg_end, ValIt val_begin,
                            ValIt val_end, dh::device_vector<std::size_t> *p_sorted_idx) {
   auto cuctx = ctx->CUDACtx();
-  using Tup = thrust::tuple<std::int32_t, float>;
+  using Tup = detail::tuple_ns::tuple<std::int32_t, float>;
   auto &sorted_idx = *p_sorted_idx;
   std::size_t n = std::distance(val_begin, val_end);
   sorted_idx.resize(n);
   dh::Iota(dh::ToSpan(sorted_idx), cuctx->Stream());
   dh::device_vector<Tup> keys(sorted_idx.size());
-  auto key_it = dh::MakeTransformIterator<Tup>(thrust::make_counting_iterator(0ul),
-                                               [=] XGBOOST_DEVICE(std::size_t i) -> Tup {
-                                                 std::int32_t seg_idx;
-                                                 if (i < *seg_begin) {
-                                                   seg_idx = -1;
-                                                 } else {
-                                                   seg_idx = dh::SegmentId(seg_begin, seg_end, i);
-                                                 }
-                                                 auto residue = val_begin[i];
-                                                 return thrust::make_tuple(seg_idx, residue);
-                                               });
+  auto key_it = dh::MakeIndexTransformIter([=] XGBOOST_DEVICE(std::size_t i) -> Tup {
+    std::int32_t seg_idx;
+    if (i < *seg_begin) {
+      seg_idx = -1;
+    } else {
+      seg_idx = dh::SegmentId(seg_begin, seg_end, i);
+    }
+    auto residue = val_begin[i];
+    return detail::tuple_ns::make_tuple(seg_idx, residue);
+  });
   thrust::copy(ctx->CUDACtx()->CTP(), key_it, key_it + keys.size(), keys.begin());
   thrust::stable_sort_by_key(cuctx->TP(), keys.begin(), keys.end(), sorted_idx.begin(),
                              [=] XGBOOST_DEVICE(Tup const &l, Tup const &r) {
-                               if (thrust::get<0>(l) != thrust::get<0>(r)) {
-                                 return thrust::get<0>(l) < thrust::get<0>(r);  // segment index
+                               using detail::tuple_ns::get;
+                               if (get<0>(l) != get<0>(r)) {
+                                 // segment index
+                                 return get<0>(l) < get<0>(r);
                                }
-                               return thrust::get<1>(l) < thrust::get<1>(r);    // residue
+                               return get<1>(l) < get<1>(r);  // residue
                              });
 }
 
-#if defined(XGBOOST_USE_CUDA)
 template <bool accending, typename IdxT, typename U>
 void ArgSort(Context const *ctx, Span<U> keys, Span<IdxT> sorted_idx) {
   std::size_t bytes = 0;
@@ -245,142 +261,28 @@ void ArgSort(Context const *ctx, Span<U> keys, Span<IdxT> sorted_idx) {
   dh::Iota(sorted_idx, cuctx->Stream());
 
   using KeyT = typename decltype(keys)::value_type;
-  using ValueT = std::remove_const_t<IdxT>;
-
   dh::TemporaryArray<KeyT> out(keys.size());
-  cub::DoubleBuffer<KeyT> d_keys(const_cast<KeyT *>(keys.data()), out.data().get());
   dh::TemporaryArray<IdxT> sorted_idx_out(sorted_idx.size());
-  cub::DoubleBuffer<ValueT> d_values(const_cast<ValueT *>(sorted_idx.data()),
-                                     sorted_idx_out.data().get());
 
-  // track https://github.com/NVIDIA/cub/pull/340 for 64bit length support
-  using OffsetT = std::conditional_t<!dh::BuildWithCUDACub(), std::ptrdiff_t, int32_t>;
-  CHECK_LE(sorted_idx.size(), std::numeric_limits<OffsetT>::max());
-
-  if (accending) {
-    void *d_temp_storage = nullptr;
-#if THRUST_MAJOR_VERSION >= 2
-    dh::safe_cuda((cub::DispatchRadixSort<detail::kCubSortOrderAscending, KeyT, ValueT, OffsetT>::Dispatch(
-        d_temp_storage, bytes, d_keys, d_values, sorted_idx.size(), 0, sizeof(KeyT) * 8, false,
-        cuctx->Stream())));
-#else
-    dh::safe_cuda((cub::DispatchRadixSort<detail::kCubSortOrderAscending, KeyT, ValueT, OffsetT>::Dispatch(
-        d_temp_storage, bytes, d_keys, d_values, sorted_idx.size(), 0, sizeof(KeyT) * 8, false,
-        nullptr, false)));
-#endif
-    dh::TemporaryArray<char> storage(bytes);
-    d_temp_storage = storage.data().get();
-#if THRUST_MAJOR_VERSION >= 2
-    dh::safe_cuda((cub::DispatchRadixSort<detail::kCubSortOrderAscending, KeyT, ValueT, OffsetT>::Dispatch(
-        d_temp_storage, bytes, d_keys, d_values, sorted_idx.size(), 0, sizeof(KeyT) * 8, false,
-        cuctx->Stream())));
-#else
-    dh::safe_cuda((cub::DispatchRadixSort<detail::kCubSortOrderAscending, KeyT, ValueT, OffsetT>::Dispatch(
-        d_temp_storage, bytes, d_keys, d_values, sorted_idx.size(), 0, sizeof(KeyT) * 8, false,
-        nullptr, false)));
-#endif
-  } else {
-    void *d_temp_storage = nullptr;
-#if THRUST_MAJOR_VERSION >= 2
-    dh::safe_cuda((cub::DispatchRadixSort<detail::kCubSortOrderDescending, KeyT, ValueT, OffsetT>::Dispatch(
-        d_temp_storage, bytes, d_keys, d_values, sorted_idx.size(), 0, sizeof(KeyT) * 8, false,
-        cuctx->Stream())));
-#else
-    dh::safe_cuda((cub::DispatchRadixSort<detail::kCubSortOrderDescending, KeyT, ValueT, OffsetT>::Dispatch(
-        d_temp_storage, bytes, d_keys, d_values, sorted_idx.size(), 0, sizeof(KeyT) * 8, false,
-        nullptr, false)));
-#endif
-    dh::TemporaryArray<char> storage(bytes);
-    d_temp_storage = storage.data().get();
-#if THRUST_MAJOR_VERSION >= 2
-    dh::safe_cuda((cub::DispatchRadixSort<detail::kCubSortOrderDescending, KeyT, ValueT, OffsetT>::Dispatch(
-        d_temp_storage, bytes, d_keys, d_values, sorted_idx.size(), 0, sizeof(KeyT) * 8, false,
-        cuctx->Stream())));
-#else
-    dh::safe_cuda((cub::DispatchRadixSort<detail::kCubSortOrderDescending, KeyT, ValueT, OffsetT>::Dispatch(
-        d_temp_storage, bytes, d_keys, d_values, sorted_idx.size(), 0, sizeof(KeyT) * 8, false,
-        nullptr, false)));
-#endif
-  }
+  auto sort = [&](void *storage) {
+    if (accending) {
+      dh::safe_cuda(cub::DeviceRadixSort::SortPairs(
+          storage, bytes, keys.data(), out.data().get(), sorted_idx.data(),
+          sorted_idx_out.data().get(), sorted_idx.size(), 0, sizeof(KeyT) * 8, cuctx->Stream()));
+    } else {
+      dh::safe_cuda(cub::DeviceRadixSort::SortPairsDescending(
+          storage, bytes, keys.data(), out.data().get(), sorted_idx.data(),
+          sorted_idx_out.data().get(), sorted_idx.size(), 0, sizeof(KeyT) * 8, cuctx->Stream()));
+    }
+  };
+  sort(nullptr);
+  dh::TemporaryArray<char> storage(bytes);
+  sort(storage.data().get());
 
   dh::safe_cuda(cudaMemcpyAsync(sorted_idx.data(), sorted_idx_out.data().get(),
                                 sorted_idx.size_bytes(), cudaMemcpyDeviceToDevice,
                                 cuctx->Stream()));
 }
-#endif
-
-#if defined(XGBOOST_USE_HIP)
-template <bool ascending, typename IdxT, typename U>
-void ArgSort(Context const *ctx, Span<U> keys, Span<IdxT> sorted_idx) {
-    using KeyT = typename std::remove_const_t<U>;
-    using ValueT = std::remove_const_t<IdxT>;
-    auto cuctx = ctx->CUDACtx();
-    auto stream = cuctx->Stream();
-    size_t size = keys.size();
-
-    // Initialize indices
-    dh::Iota(sorted_idx, stream);
-    
-    // Prepare separate buffers for both keys and indices.
-    // IMPORTANT: Don't pass keys.data() directly to rocprim::double_buffer,
-    // as rocprim uses both buffers as scratch space and will overwrite the input.
-    dh::TemporaryArray<KeyT> keys_buf1(size);
-    dh::TemporaryArray<KeyT> keys_buf2(size);
-    dh::TemporaryArray<ValueT> idx_buf1(size);
-    dh::TemporaryArray<ValueT> idx_buf2(size);
-    
-    // Copy input data to temporary buffers
-    dh::safe_cuda(hipMemcpy(keys_buf1.data().get(), keys.data(), size * sizeof(KeyT),
-                            hipMemcpyDeviceToDevice));
-    dh::safe_cuda(hipMemcpy(idx_buf1.data().get(), sorted_idx.data(), size * sizeof(ValueT),
-                            hipMemcpyDeviceToDevice));
-
-    rocprim::double_buffer<KeyT> d_keys(keys_buf1.data().get(), keys_buf2.data().get());
-    rocprim::double_buffer<ValueT> d_values(idx_buf1.data().get(), idx_buf2.data().get());
-
-    // Query temporary storage size
-    size_t temp_storage_bytes = 0;
-    if constexpr (ascending) {
-        rocprim::radix_sort_pairs(
-            nullptr, temp_storage_bytes,
-            d_keys, d_values, size,
-            0, sizeof(KeyT) * 8,
-            stream
-        );
-    } else {
-        rocprim::radix_sort_pairs_desc(
-            nullptr, temp_storage_bytes,
-            d_keys, d_values, size,
-            0, sizeof(KeyT) * 8,
-            stream
-        );
-    }
-
-    // Allocate temporary storage and execute sort
-    dh::TemporaryArray<char> temp_storage(temp_storage_bytes);
-    
-    if constexpr (ascending) {
-        rocprim::radix_sort_pairs(
-            temp_storage.data().get(), temp_storage_bytes,
-            d_keys, d_values, size,
-            0, sizeof(KeyT) * 8,
-            stream
-        );
-    } else {
-        rocprim::radix_sort_pairs_desc(
-            temp_storage.data().get(), temp_storage_bytes,
-            d_keys, d_values, size,
-            0, sizeof(KeyT) * 8,
-            stream
-        );
-    }
-
-    // Copy result from the active buffer back to sorted_idx
-    dh::safe_cuda(hipMemcpyAsync(sorted_idx.data(), d_values.current(),
-                                 sizeof(ValueT) * size, hipMemcpyDeviceToDevice, stream));
-}
-
-#endif // XGBOOST_USE_HIP
 
 template <typename InIt, typename OutIt, typename Predicate>
 void CopyIf(CUDAContext const *cuctx, InIt in_first, InIt in_second, OutIt out_first,
@@ -396,72 +298,33 @@ void CopyIf(CUDAContext const *cuctx, InIt in_first, InIt in_second, OutIt out_f
   }
 }
 
-// Go one level down into cub::DeviceScan API to set OffsetT as 64 bit So we don't crash
-// on n > 2^31.
 template <typename InputIteratorT, typename OutputIteratorT, typename ScanOpT, typename OffsetT>
 void InclusiveScan(xgboost::Context const *ctx, InputIteratorT d_in, OutputIteratorT d_out,
                    ScanOpT scan_op, OffsetT num_items) {
-
-#if (defined(XGBOOST_USE_CUDA) && (CUB_VERSION >= 300000))
   static_assert(std::is_unsigned_v<OffsetT>, "OffsetT must be unsigned");
   static_assert(sizeof(OffsetT) >= 4, "OffsetT must be at least 4 bytes long");
-#endif
-  auto cuctx = ctx->CUDACtx();
   std::size_t bytes = 0;
-#if defined(XGBOOST_USE_CUDA)
-#if THRUST_MAJOR_VERSION >= 2
-  dh::safe_cuda((
-      cub::DispatchScan<InputIteratorT, OutputIteratorT, ScanOpT, cub::NullType, OffsetT>::Dispatch(
-          nullptr, bytes, d_in, d_out, scan_op, cub::NullType(), num_items, nullptr)));
-#else
-  safe_cuda((
-      cub::DispatchScan<InputIteratorT, OutputIteratorT, ScanOpT, cub::NullType, OffsetT>::Dispatch(
-          nullptr, bytes, d_in, d_out, scan_op, cub::NullType(), num_items, nullptr, false)));
-#endif // THRUST_MAJOR_VERSION
-#endif // XGBOOST_USE_CUDA
-
-#if defined(XGBOOST_USE_HIP)
-		hipcub::DeviceScan::InclusiveScan(nullptr, bytes, d_in, d_out, scan_op, num_items, nullptr);
-#endif
-
+  auto stream = ctx->CUDACtx()->Stream();
+  dh::safe_cuda(
+      cub::DeviceScan::InclusiveScan(nullptr, bytes, d_in, d_out, scan_op, num_items, stream));
   dh::TemporaryArray<char> storage(bytes);
-
-#if defined(XGBOOST_USE_CUDA)
-#if THRUST_MAJOR_VERSION >= 2
-  dh::safe_cuda((
-      cub::DispatchScan<InputIteratorT, OutputIteratorT, ScanOpT, cub::NullType, OffsetT>::Dispatch(
-          storage.data().get(), bytes, d_in, d_out, scan_op, cub::NullType(), num_items, nullptr)));
-#else
-  safe_cuda((
-      cub::DispatchScan<InputIteratorT, OutputIteratorT, ScanOpT, cub::NullType, OffsetT>::Dispatch(
-          storage.data().get(), bytes, d_in, d_out, scan_op, cub::NullType(), num_items, nullptr,
-          false)));
-#endif
-#endif
-
-#if defined(XGBOOST_USE_HIP)
-      hipcub::DeviceScan::InclusiveScan(storage.data().get(), bytes, d_in, d_out, scan_op, num_items, nullptr);
-#endif
+  dh::safe_cuda(
+      cub::DeviceScan::InclusiveScan(storage.data().get(), bytes, d_in, d_out, scan_op, num_items,
+                                     stream));
 }
 
 template <typename InputIteratorT, typename OutputIteratorT, typename OffsetT>
 void InclusiveSum(Context const *ctx, InputIteratorT d_in, OutputIteratorT d_out,
                   OffsetT num_items) {
-#if defined(XGBOOST_USE_CUDA)
-#if CUB_VERSION >= 300000
-  InclusiveScan(ctx, d_in, d_out, cuda::std::plus{}, num_items);
+#if CUB_VERSION >= 200800 || defined(XGBOOST_USE_HIP)
+  InclusiveScan(ctx, d_in, d_out, std::plus{}, num_items);
 #else
   InclusiveScan(ctx, d_in, d_out, cub::Sum{}, num_items);
 #endif
-#endif
-#if defined(XGBOOST_USE_HIP)
-  InclusiveScan(ctx, d_in, d_out, std::plus{}, num_items);
-#endif
-
 }
 
 template <typename... Args>
-void RunLengthEncode(dh::CUDAStreamView stream, Args &&...args) {
+void RunLengthEncode(curt::StreamRef stream, Args &&...args) {
   std::size_t n_bytes = 0;
   dh::safe_cuda(cub::DeviceRunLengthEncode::Encode(nullptr, n_bytes, args..., stream));
   dh::CachingDeviceUVector<char> tmp(n_bytes);
@@ -469,7 +332,7 @@ void RunLengthEncode(dh::CUDAStreamView stream, Args &&...args) {
 }
 
 template <typename... Args>
-void SegmentedSum(dh::CUDAStreamView stream, Args &&...args) {
+void SegmentedSum(curt::StreamRef stream, Args &&...args) {
   std::size_t n_bytes = 0;
   dh::safe_cuda(cub::DeviceSegmentedReduce::Sum(nullptr, n_bytes, args..., stream));
   dh::CachingDeviceUVector<char> tmp(n_bytes);
@@ -493,8 +356,7 @@ AllOf(Policy policy, InputIt first, InputIt second, Chk &&check) {
   auto n = std::distance(first, second);
   auto it =
       dh::MakeIndexTransformIter([=] XGBOOST_DEVICE(std::size_t i) { return check(first[i]); });
-  return dh::Reduce(policy, it, it + n, true, thrust::logical_and<>{});
+  return dh::Reduce(policy, it, it + n, true, std::logical_and<>{});
 }
 }  // namespace xgboost::common
 #endif  // XGBOOST_COMMON_ALGORITHM_CUH_
-

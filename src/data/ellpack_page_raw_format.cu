@@ -1,18 +1,17 @@
 /**
- * Copyright 2019-2025, XGBoost contributors
+ * Copyright 2019-2026, XGBoost contributors
  */
 #include <dmlc/registry.h>
 
 #include <cstddef>  // for size_t
 #include <vector>   // for vector
 
-#include "../common/cuda_rt_utils.h"
-#include "../common/device_helpers.cuh"  // for DefaultStream, CUDAEvent, CurrentDevice (HIP)
-#include "../common/cuda_stream.h"          // for Event
-#include "../common/io.h"                   // for AlignedResourceReadStream, AlignedFileWriteStream
-#include "../common/ref_resource_view.cuh"  // for MakeFixedVecWithCudaMalloc
-#include "../common/ref_resource_view.h"    // for ReadVec, WriteVec
-#include "ellpack_page.cuh"                 // for EllpackPage
+#include "../common/cuda_context.cuh"     // for CUDAContext
+#include "../common/cuda_stream.h"        // for Event
+#include "../common/device_helpers.cuh"   // for DefaultStream, CUDAEvent, CurrentDevice (HIP)
+#include "../common/io.h"                 // for AlignedResourceReadStream, AlignedFileWriteStream
+#include "../common/ref_resource_view.h"  // for ReadVec, WriteVec
+#include "ellpack_page.cuh"               // for EllpackPage
 #include "ellpack_page_raw_format.h"
 #include "ellpack_page_source.h"
 
@@ -21,9 +20,9 @@ DMLC_REGISTRY_FILE_TAG(ellpack_page_raw_format);
 
 namespace {
 // Function to support system without HMM or ATS
-template <typename T>
-[[nodiscard]] bool ReadDeviceVec(common::AlignedResourceReadStream* fi,
-                                 common::RefResourceView<T>* vec) {
+[[nodiscard]] bool ReadDeviceVec(Context const* ctx, common::AlignedResourceReadStream* fi,
+                                 EllpackPagePool* pool,
+                                 common::RefResourceView<common::CompressedByteT>* vec) {
   xgboost_NVTX_FN_RANGE();
 
   std::uint64_t n{0};
@@ -34,16 +33,16 @@ template <typename T>
     return true;
   }
 
-  auto expected_bytes = sizeof(T) * n;
+  auto expected_bytes = sizeof(common::CompressedByteT) * n;
 
   auto [ptr, n_bytes] = fi->Consume(expected_bytes);
   if (n_bytes != expected_bytes) {
     return false;
   }
 
-  *vec = common::MakeFixedVecWithCudaMalloc<T>(n);
+  *vec = pool->Allocate(expected_bytes);
   dh::safe_cuda(
-      cudaMemcpyAsync(vec->data(), ptr, n_bytes, cudaMemcpyDefault, curt::DefaultStream()));
+      cudaMemcpyAsync(vec->data(), ptr, n_bytes, cudaMemcpyDefault, ctx->CUDACtx()->Stream()));
   return true;
 }
 }  // namespace
@@ -56,25 +55,26 @@ template <typename T>
 [[nodiscard]] bool EllpackPageRawFormat::Read(EllpackPage* page,
                                               common::AlignedResourceReadStream* fi) {
   xgboost_NVTX_FN_RANGE();
-  auto* impl = page->Impl();
+  bst_idx_t n_rows{0}, row_stride{0}, base_rowid{0}, n_symbols{0};
+  bool is_dense{false};
+  common::RefResourceView<common::CompressedByteT> gidx_buffer;
 
-  RET_IF_NOT(fi->Read(&impl->n_rows));
-  RET_IF_NOT(fi->Read(&impl->is_dense));
-  RET_IF_NOT(fi->Read(&impl->info.row_stride));
+  RET_IF_NOT(fi->Read(&n_rows));
+  RET_IF_NOT(fi->Read(&is_dense));
+  RET_IF_NOT(fi->Read(&row_stride));
 
   if (this->param_.prefetch_copy || !has_hmm_ats_) {
-    RET_IF_NOT(ReadDeviceVec(fi, &impl->gidx_buffer));
+    RET_IF_NOT(ReadDeviceVec(ctx_, fi, pool_, &gidx_buffer));
   } else {
-    RET_IF_NOT(common::ReadVec(fi, &impl->gidx_buffer));
+    RET_IF_NOT(common::ReadVec(fi, &gidx_buffer));
   }
-  RET_IF_NOT(fi->Read(&impl->base_rowid));
-  bst_idx_t n_symbols{0};
+  RET_IF_NOT(fi->Read(&base_rowid));
   RET_IF_NOT(fi->Read(&n_symbols));
-  impl->SetNumSymbols(n_symbols);
 
-  impl->SetCuts(this->cuts_);
+  *page->Impl() = EllpackPageImpl{ctx_,      this->cuts_, is_dense,   row_stride,
+                                  n_symbols, n_rows,      base_rowid, std::move(gidx_buffer)};
 
-  curt::DefaultStream().Sync();
+  ctx_->CUDACtx()->Stream().Sync();
   return true;
 }
 
@@ -88,14 +88,13 @@ template <typename T>
   bytes += fo->Write(impl->is_dense);
   bytes += fo->Write(impl->info.row_stride);
   std::vector<common::CompressedByteT> h_gidx_buffer;
-  Context ctx = Context{}.MakeCUDA(curt::CurrentDevice());
   // write data into the h_gidx_buffer
-  [[maybe_unused]] auto h_accessor = impl->GetHostEllpack(&ctx, &h_gidx_buffer);
+  [[maybe_unused]] auto h_accessor = impl->GetHostEllpack(ctx_, &h_gidx_buffer);
   bytes += common::WriteVec(fo, h_gidx_buffer);
   bytes += fo->Write(impl->base_rowid);
   bytes += fo->Write(impl->NumSymbols());
 
-  curt::DefaultStream().Sync();
+  ctx_->CUDACtx()->Stream().Sync();
   return bytes;
 }
 
@@ -105,10 +104,10 @@ template <typename T>
   auto* impl = page->Impl();
   CHECK(this->cuts_->cut_values_.DeviceCanRead());
 
-  auto ctx = Context{}.MakeCUDA(curt::CurrentDevice());
+  auto stream = ctx_->CUDACtx()->Stream();
 
   auto dispatch = [&] {
-    fi->Read(&ctx, page, this->param_.prefetch_copy || !this->has_hmm_ats_);
+    fi->Read(ctx_, page, this->param_.prefetch_copy || !this->has_hmm_ats_, pool_);
     impl->SetCuts(this->cuts_);
   };
 
@@ -117,18 +116,18 @@ template <typename T>
     float milliseconds = 0;
 #if defined(XGBOOST_USE_HIP)
     // HIP: CUDAStreamView is not StreamRef; construct StreamRef from underlying stream.
-    curt::StreamRef stream(static_cast<cudaStream_t>(ctx.CUDACtx()->Stream()));
-    start.Record(stream);
+    curt::StreamRef sref(static_cast<cudaStream_t>(stream));
+    start.Record(sref);
 #else
-    start.Record(ctx.CUDACtx()->Stream());
+    start.Record(stream);
 #endif
 
     dispatch();
 
 #if defined(XGBOOST_USE_HIP)
-    stop.Record(stream);
+    stop.Record(sref);
 #else
-    stop.Record(ctx.CUDACtx()->Stream());
+    stop.Record(stream);
 #endif
     stop.Sync();
     dh::safe_cuda(cudaEventElapsedTime(&milliseconds, start, stop));
@@ -139,7 +138,7 @@ template <typename T>
     dispatch();
   }
 
-  curt::DefaultStream().Sync();
+  stream.Sync();
 
   return true;
 }
@@ -148,8 +147,8 @@ template <typename T>
                                                       EllpackHostCacheStream* fo) const {
   xgboost_NVTX_FN_RANGE_C(3, 252, 198);
 
-  bool new_page = fo->Write(page);
-  curt::DefaultStream().Sync();
+  bool new_page = fo->Write(ctx_, page);
+  ctx_->CUDACtx()->Stream().Sync();
 
   if (new_page) {
     auto cache = fo->Share();

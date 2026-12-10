@@ -38,16 +38,18 @@ class GBTreeModelView {
 
  public:
   explicit GBTreeModelView(DeviceOrd device, gbm::GBTreeModel const& model, bool need_stat,
-                           bst_tree_t tree_begin, bst_tree_t tree_end, std::mutex* p_mu,
-                           CopyViews&& copy)
+                           bst_tree_t tree_begin, bst_tree_t tree_end, CopyViews&& copy)
       : tree_begin{tree_begin},
         tree_end{tree_end},
-        n_groups{model.learner_model_param->OutputLength()},
-        n_features{model.learner_model_param->num_feature} {
+        n_groups{model.learner_model_state->OutputLength()},
+        n_features{model.learner_model_state->num_feature} {
     // Make sure the trees are pulled to target device without race.
-    std::lock_guard guard{*p_mu};
+    std::lock_guard guard{model.Mutex()};
     // Create tree views.
     std::vector<TreeViewVar> trees;
+    CHECK_GE(this->tree_end, this->tree_begin);
+    auto n_trees = this->tree_end - this->tree_begin;
+    trees.reserve(n_trees);
     for (bst_tree_t tree_idx = this->tree_begin; tree_idx < this->tree_end; ++tree_idx) {
       auto const& p_tree = model.trees[tree_idx];
       if (p_tree->IsMultiTarget()) {
@@ -63,8 +65,6 @@ class GBTreeModelView {
 
     copy(&this->trees_, std::move(trees));  // NOLINT[build/include_what_you_use]
 
-    CHECK_GE(this->tree_end, this->tree_begin);
-    auto n_trees = this->tree_end - this->tree_begin;
     model.tree_info.SetDevice(device);
     this->tree_groups = model.TreeGroups(device).subspan(this->tree_begin, n_trees);
     CHECK_EQ(n_trees, this->trees_.size());

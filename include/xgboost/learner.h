@@ -1,5 +1,5 @@
 /**
- * Copyright 2015-2025, XGBoost Contributors
+ * Copyright 2015-2026, XGBoost Contributors
  *
  * \brief Learner interface that integrates objective, gbm and evaluation together.
  *  This is the user facing XGBoost training module.
@@ -20,7 +20,6 @@
 
 #include <algorithm>  // for max
 #include <cstdint>    // for int32_t, uint32_t, uint8_t
-#include <map>        // for map
 #include <memory>     // for shared_ptr, unique_ptr
 #include <string>     // for string
 #include <utility>    // for move
@@ -68,9 +67,10 @@ class Learner : public Model, public Configurable, public dmlc::Serializable {
  public:
   ~Learner() override;
   /*!
-   * \brief Configure Learner based on set parameters.
+   * \brief Configure Learner with a parameter batch.
+   * \param args Ordered parameter batch. Repeated parameters are preserved.
    */
-  virtual void Configure() = 0;
+  virtual void Configure(Args const& args = {}) = 0;
   /*!
    * \brief update the model for one iteration
    *  With the specified objective function.
@@ -96,8 +96,7 @@ class Learner : public Model, public Configurable, public dmlc::Serializable {
    * \param data_names name of each dataset
    * \return a string corresponding to the evaluation result
    */
-  virtual std::string EvalOneIter(int iter,
-                                  const std::vector<std::shared_ptr<DMatrix>>& data_sets,
+  virtual std::string EvalOneIter(int iter, const std::vector<std::shared_ptr<DMatrix>>& data_sets,
                                   const std::vector<std::string>& data_names) = 0;
   /*!
    * \brief get prediction given the model.
@@ -111,12 +110,20 @@ class Learner : public Model, public Configurable, public dmlc::Serializable {
    * \param pred_contribs whether to only predict the feature contributions
    * \param approx_contribs whether to approximate the feature contributions for speed
    * \param pred_interactions whether to compute the feature pair contributions
+   * @param strict_shape Retain the output-group axis for value, margin, and SHAP outputs;
+   *        use the four-dimensional leaf layout and validate that it is representable.
+   * @return Shape of the row-major buffer in out_preds after any objective transformation.
+   *         Non-strict value, margin, and SHAP shapes omit a singleton output-group axis.
+   *         Leaf shapes follow GradientBooster::PredictLeaf. Trailing dimensions are
+   *         preserved for zero rows.
    */
-  virtual void Predict(std::shared_ptr<DMatrix> data, bool output_margin,
-                       HostDeviceVector<bst_float>* out_preds, bst_layer_t layer_begin,
-                       bst_layer_t layer_end, bool training = false, bool pred_leaf = false,
-                       bool pred_contribs = false, bool approx_contribs = false,
-                       bool pred_interactions = false) = 0;
+  virtual std::vector<bst_ulong> Predict(std::shared_ptr<DMatrix> data, bool output_margin,
+                                         HostDeviceVector<bst_float>* out_preds,
+                                         bst_layer_t layer_begin, bst_layer_t layer_end,
+                                         bool training = false, bool pred_leaf = false,
+                                         bool pred_contribs = false, bool approx_contribs = false,
+                                         bool pred_interactions = false,
+                                         bool strict_shape = false) = 0;
 
   /*!
    * \brief Inplace prediction.
@@ -127,10 +134,15 @@ class Learner : public Model, public Configurable, public dmlc::Serializable {
    * \param [in,out] out_preds   Pointer to output prediction vector.
    * \param          layer_begin Beginning of boosted tree layer used for prediction.
    * \param          layer_end   End of booster layer. 0 means do not limit trees.
+   * @param strict_shape Retain a singleton output-group axis.
+   * @return Shape of the row-major buffer in *out_preds after any objective transformation:
+   *         `(rows, outputs)`, or `(rows,)` when outputs is one and strict_shape is false.
+   *         The output width is preserved for zero rows.
    */
-  virtual void InplacePredict(std::shared_ptr<DMatrix> p_m, PredictionType type, float missing,
-                              HostDeviceVector<float>** out_preds, bst_layer_t layer_begin,
-                              bst_layer_t layer_end) = 0;
+  virtual std::vector<bst_ulong> InplacePredict(std::shared_ptr<DMatrix> p_m, PredictionType type,
+                                                float missing, HostDeviceVector<float>** out_preds,
+                                                bst_layer_t layer_begin, bst_layer_t layer_end,
+                                                bool strict_shape = false) = 0;
 
   /*!
    * \brief Calculate feature score.  See doc in C API for outputs.
@@ -151,22 +163,6 @@ class Learner : public Model, public Configurable, public dmlc::Serializable {
 
   void LoadModel(Json const& in) override = 0;
   void SaveModel(Json* out) const override = 0;
-
-  /*!
-   * \brief Set multiple parameters at once.
-   *
-   * \param args parameters.
-   */
-  virtual void SetParams(Args const& args) = 0;
-  /*!
-   * \brief Set parameter for booster
-   *
-   *  The property will NOT be saved along with booster
-   *
-   * \param key   The key of parameter
-   * \param value The value of parameter
-   */
-  virtual void SetParam(const std::string& key, const std::string& value) = 0;
 
   /**
    * @brief Get the number of features of the booster.
@@ -206,7 +202,7 @@ class Learner : public Model, public Configurable, public dmlc::Serializable {
    * \brief Set the feature names for current booster.
    * \param fn Input feature names
    */
-  virtual  void SetFeatureNames(std::vector<std::string> const& fn) = 0;
+  virtual void SetFeatureNames(std::vector<std::string> const& fn) = 0;
   /*!
    * \brief Get the feature names for current booster.
    * \param fn Output feature names
@@ -245,8 +241,7 @@ class Learner : public Model, public Configurable, public dmlc::Serializable {
    * \param format the format to dump the model in
    * \return a vector of dump for boosters.
    */
-  virtual std::vector<std::string> DumpModel(const FeatureMap& fmap,
-                                             bool with_stats,
+  virtual std::vector<std::string> DumpModel(const FeatureMap& fmap, bool with_stats,
                                              std::string format) = 0;
 
   virtual XGBAPIThreadLocalEntry& GetThreadLocal() const = 0;
@@ -259,16 +254,11 @@ class Learner : public Model, public Configurable, public dmlc::Serializable {
    * \param cache_data The matrix to cache the prediction.
    * \return Created learner.
    */
-  static Learner* Create(const std::vector<std::shared_ptr<DMatrix> >& cache_data);
+  static Learner* Create(const std::vector<std::shared_ptr<DMatrix>>& cache_data);
   /**
    * \brief Return the context object of this Booster.
    */
   virtual Context const* Ctx() const = 0;
-  /*!
-   * \brief Get configuration arguments currently stored by the learner
-   * \return Key-value pairs representing configuration arguments
-   */
-  virtual const std::map<std::string, std::string>& GetConfigurationArguments() const = 0;
 
  protected:
   /*! \brief objective function */
@@ -276,12 +266,10 @@ class Learner : public Model, public Configurable, public dmlc::Serializable {
   /*! \brief The gradient booster used by the model*/
   std::unique_ptr<GradientBooster> gbm_;
   /*! \brief The evaluation metrics used to evaluate the model. */
-  std::vector<std::unique_ptr<Metric> > metrics_;
+  std::vector<std::unique_ptr<Metric>> metrics_;
   /*! \brief Training parameter. */
   Context ctx_;
 };
-
-struct LearnerModelParamLegacy;
 
 /**
  * @brief Strategy for building multi-target models.
@@ -292,55 +280,55 @@ enum class MultiStrategy : std::int32_t {
 };
 
 /**
- * @brief Basic model parameters, used to describe the booster.
+ * @brief State shared by the learner and gradient booster.
  */
-struct LearnerModelParam {
+struct LearnerModelState {
  private:
   /**
-   * @brief Global bias, this is just a scalar value but can be extended to vector when we
-   *        support multi-class and multi-target.
-   *
-   * The value stored here is the value before applying the inverse link function, used
-   * for initializing the prediction matrix/vector.
+   * @brief Intercept in margin space, used to initialize predictions.
    */
   linalg::Vector<float> base_score_;
-
-  LearnerModelParam(LearnerModelParamLegacy const& user_param, ObjInfo t,
-                    MultiStrategy multi_strategy);
+  /** @brief Intercept in objective space, used for model serialization. */
+  std::vector<float> base_score_value_;
 
  public:
-  /**
-   * @brief The number of features.
-   */
+  /** @brief The number of features. */
   bst_feature_t num_feature{0};
-  /**
-   * @brief The number of classes or targets.
-   */
+  /** @brief Number of classes for a multi-class model. */
+  std::int32_t num_class{0};
+  /** @brief Number of targets. */
+  bst_target_t num_target{1};
+  /** @brief Whether the intercept should be estimated from training data. */
+  bool boost_from_average{true};
+  /** @brief The number of classes or targets. */
   std::uint32_t num_output_group{0};
-  /**
-   * @brief Current task, determined by objective.
-   */
+  /** @brief Current task, determined by objective. */
   ObjInfo task{ObjInfo::kRegression};
-  /**
-   * @brief Strategy for building multi-target models.
-   */
+  /** @brief Strategy for building multi-target models. */
   MultiStrategy multi_strategy{MultiStrategy::kOneOutputPerTree};
 
-  LearnerModelParam() = default;
-  LearnerModelParam(Context const* ctx, LearnerModelParamLegacy const& user_param,
-                    linalg::Vector<float> base_score, ObjInfo t, MultiStrategy multi_strategy);
+  LearnerModelState() = default;
+  LearnerModelState(Context const* ctx, bst_feature_t n_features, std::int32_t n_classes,
+                    bst_target_t n_targets, bool boost_from_average,
+                    std::vector<float> base_score_value, linalg::Vector<float> base_score,
+                    ObjInfo task, MultiStrategy multi_strategy);
   // This ctor is only used by tests.
-  LearnerModelParam(bst_feature_t n_features, linalg::Vector<float> base_score,
+  LearnerModelState(bst_feature_t n_features, linalg::Vector<float> base_score,
                     std::uint32_t n_groups, bst_target_t n_targets, MultiStrategy multi_strategy)
       : base_score_{std::move(base_score)},
         num_feature{n_features},
+        num_class{n_groups > 1 ? static_cast<std::int32_t>(n_groups) : 0},
+        num_target{n_targets},
         num_output_group{std::max(n_groups, n_targets)},
         multi_strategy{multi_strategy} {}
 
   linalg::VectorView<float const> BaseScore(Context const* ctx) const;
   [[nodiscard]] linalg::VectorView<float const> BaseScore(DeviceOrd device) const;
+  [[nodiscard]] std::vector<float> const& BaseScoreValue() const { return base_score_value_; }
+  void SetBaseScore(Context const* ctx, std::vector<float> value, linalg::Vector<float> margin);
+  void ConfigureDevice(Context const* ctx);
 
-  void Copy(LearnerModelParam const& that);
+  void Copy(LearnerModelState const& that);
   [[nodiscard]] bool IsVectorLeaf() const noexcept {
     return multi_strategy == MultiStrategy::kMultiOutputTree;
   }
@@ -349,8 +337,10 @@ struct LearnerModelParam {
     return this->IsVectorLeaf() ? this->OutputLength() : 1;
   }
 
-  /* \brief Whether this parameter is initialized with LearnerModelParamLegacy. */
-  [[nodiscard]] bool Initialized() const { return num_feature != 0 && num_output_group != 0; }
+  [[nodiscard]] bool NeedsInitialization() const {
+    return num_feature == 0 || num_output_group == 0 || base_score_.Size() == 0;
+  }
+  [[nodiscard]] bool Initialized() const { return !this->NeedsInitialization(); }
 };
 
 }  // namespace xgboost

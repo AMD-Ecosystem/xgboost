@@ -37,12 +37,12 @@ xgb.params(
   monotone_constraints = NULL,
   interaction_constraints = NULL,
   multi_strategy = NULL,
+  multi_projection_ratio = NULL,
   base_score = NULL,
   eval_metric = NULL,
   seed_per_iteration = NULL,
   device = NULL,
   disable_default_eval_metric = NULL,
-  use_rmm = NULL,
   max_cached_hist_node = NULL,
   max_cat_to_onehot = NULL,
   max_cat_threshold = NULL,
@@ -57,6 +57,7 @@ xgb.params(
   tweedie_variance_power = NULL,
   huber_slope = NULL,
   quantile_alpha = NULL,
+  expectile_alpha = NULL,
   aft_loss_distribution = NULL,
   aft_loss_distribution_scale = NULL,
   lambdarank_pair_method = NULL,
@@ -65,7 +66,8 @@ xgb.params(
   lambdarank_score_normalization = NULL,
   lambdarank_unbiased = NULL,
   lambdarank_bias_norm = NULL,
-  ndcg_exp_gain = NULL
+  ndcg_exp_gain = NULL,
+  fail_on_invalid_gpu_id = NULL
 )
 }
 \arguments{
@@ -85,14 +87,14 @@ Supported values are:
 \item \code{"reg:absoluteerror"}: Regression with L1 error. When tree model is used, leaf value is refreshed after tree construction. If used in distributed training, the leaf value is calculated as the mean value from all workers, which is not guaranteed to be optimal.
 
 Version added: 1.7.0
-\item \code{"reg:quantileerror"}: Quantile loss, also known as "pinball loss". See later sections for its parameter and \href{https://xgboost.readthedocs.io/en/latest/python/examples/quantile_regression.html#sphx-glr-python-examples-quantile-regression-py}{Quantile Regression} for a worked example.
+\item \code{"reg:quantileerror"}: Quantile loss, also known as "pinball loss". See later sections for its parameter and \href{https://xgboost.readthedocs.io/en/latest/python/examples/prediction_intervals.html#sphx-glr-python-examples-prediction-intervals-py}{Prediction Intervals} for a worked example.
 
 Version added: 2.0.0
+\item \code{"reg:expectileerror"}: Expectile loss. See later sections for its parameter.
 \item \code{"binary:logistic"}: logistic regression for binary classification, output probability
 \item \code{"binary:logitraw"}: logistic regression for binary classification, output score before logistic transformation
 \item \code{"binary:hinge"}: hinge loss for binary classification. This makes predictions of 0 or 1, rather than producing probabilities.
 \item \code{"count:poisson"}: Poisson regression for count data, output mean of Poisson distribution.
-\code{"max_delta_step"} is set to 0.7 by default in Poisson regression (used to safeguard optimization)
 \item \code{"survival:cox"}: Cox regression for right censored survival time data (negative values are considered right censored).
 
 Note that predictions are returned on the hazard ratio scale (i.e., as HR = exp(marginal_prediction) in the proportional hazard function \code{h(t) = h0(t) * HR}).
@@ -239,7 +241,6 @@ A comma separated string defining the sequence of tree updaters to run, providin
 \item \code{"grow_quantile_histmaker"}: Grow tree using quantized histogram.
 \item \code{"grow_gpu_hist"}:  Enabled when \code{tree_method} is set to \code{"hist"} along with \code{device="cuda"}.
 \item \code{"grow_gpu_approx"}: Enabled when \code{tree_method} is set to \code{"approx"} along with \code{device="cuda"}.
-\item \code{"sync"}: synchronizes trees in all distributed nodes.
 \item \code{"refresh"}: refreshes tree's statistics and/or leaf values based on the current data. Note that no random subsampling of data rows is performed.
 \item \code{"prune"}: prunes the splits where loss < \code{min_split_loss} (or \code{gamma}) and nodes that have depth greater than \code{max_depth}.
 }
@@ -298,6 +299,14 @@ and multi-class classification. See \href{https://xgboost.readthedocs.io/en/late
 Version added: 2.0.0
 
 Note: This parameter is working-in-progress.}
+
+\item{multi_projection_ratio}{(for Tree Booster) (default = 1.0)
+Fraction of target-gradient dimensions retained by random projection for split search.
+Projection requires \code{multi_strategy = "multi_output_tree"} and \code{tree_method = "hist"}.
+
+range: \eqn{(0, 1]}
+
+Version added: 3.5.0}
 
 \item{base_score}{\itemize{
 \item The initial prediction score of all instances, global bias
@@ -383,11 +392,6 @@ To get GPU support, the R package for XGBoost must be installed from source or f
 \item{disable_default_eval_metric}{(default= \code{FALSE})
 Flag to disable default metric. Set to 1 or \code{TRUE} to disable.}
 
-\item{use_rmm}{Whether to use RAPIDS Memory Manager (RMM) to allocate cache GPU
-memory. The primary memory is always allocated on the RMM pool when XGBoost is built
-(compiled) with the RMM plugin enabled. Valid values are \code{TRUE} and \code{FALSE}. See
-\href{https://xgboost.readthedocs.io/en/latest/python/rmm-examples/index.html}{Using XGBoost with RAPIDS Memory Manager (RMM) plugin} for details.}
-
 \item{max_cached_hist_node}{(for Non-Exact Tree Methods) (default = 65536)
 Maximum number of cached nodes for histogram. This can be used with the \code{"hist"} and the
 \code{"approx"} tree methods.
@@ -396,12 +400,15 @@ Version added: 2.0.0
 \itemize{
 \item For most of the cases this parameter should not be set except for growing deep
 trees. After 3.0, this parameter affects GPU algorithms as well.
+\item For vector-leaf models with many targets, consider \code{multi_projection_ratio} to reduce
+histogram memory use.
 }}
 
-\item{max_cat_to_onehot}{(for Non-Exact Tree Methods)
-A threshold for deciding whether XGBoost should use one-hot encoding based split for
-categorical data.  When number of categories is lesser than the threshold then one-hot
-encoding is chosen, otherwise the categories will be partitioned into children nodes.
+\item{max_cat_to_onehot}{(for Non-Exact Tree Methods) (default = \code{2^32 - 1})
+Features with fewer categories than this threshold use one-hot encoding based splits;
+otherwise, partition-based splits are used.
+Since 3.5.0, all categorical features use one-hot encoding based splits by default. Set this
+parameter to \code{1} to use partitioning, or \code{4} to restore the previous default behavior.
 
 Version added: 1.6.0}
 
@@ -468,7 +475,7 @@ The number of top features to select in \code{greedy} and \code{thrifty} feature
 \item{tweedie_variance_power}{(for Tweedie Regression (\code{"objective=reg:tweedie"})) (default=1.5)
 \itemize{
 \item Parameter that controls the variance of the Tweedie distribution \code{var(y) ~ E(y)^tweedie_variance_power}
-\item range: \eqn{(1,2)}
+\item range: \eqn{[1,2)}
 \item Set closer to 2 to shift towards a gamma distribution
 \item Set closer to 1 to shift towards a Poisson distribution.
 }}
@@ -480,6 +487,9 @@ A parameter used for Pseudo-Huber loss to define the \eqn{\delta} term.}
 A scalar or a list of targeted quantiles (passed as a numeric vector).
 
 Version added: 2.0.0}
+
+\item{expectile_alpha}{(for using Expectile Loss (\code{"reg:expectileerror"}))
+A scalar or a list of targeted expectiles (passed as a numeric vector).}
 
 \item{aft_loss_distribution}{(when using AFT Survival Loss (\code{"survival:aft"}) and Negative Log Likelihood of AFT metric (\code{"aft-nloglik"}))
 Probability Density Function, \code{"normal"}, \code{"logistic"}, or \code{"extreme"}.}
@@ -524,6 +534,13 @@ Specify whether do we need to debias input click data.}
 
 \item{ndcg_exp_gain}{(for learning to rank (\code{"rank:ndcg"}, \code{"rank:map"}, \code{"rank:pairwise"})) (default = \code{TRUE})
 Whether we should use exponential gain function for \code{NDCG}. There are two forms of gain function for \code{NDCG}, one is using relevance value directly while the other is using\eqn{2^{rel} - 1} to emphasize on retrieving relevant documents. When \code{ndcg_exp_gain} is \code{TRUE} (the default), relevance degree cannot be greater than 31.}
+
+\item{fail_on_invalid_gpu_id}{(default= \code{FALSE})
+Whether to raise an error when the specified CUDA device ordinal is invalid. When set
+to \code{FALSE}, XGBoost replaces a non-negative ordinal that is greater than or equal to the
+number of visible GPUs with its value modulo that number. For example,
+\code{device = "cuda:1"} is changed to \code{device = "cuda:0"} when only one GPU is visible. When
+no GPU is visible, XGBoost falls back to the CPU regardless of this setting.}
 }
 \value{
 A list with the entries that were passed non-NULL values. It is intended to

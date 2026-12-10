@@ -20,7 +20,7 @@ which can be enabled by providing the file name with ``.json`` (or ``.ubj`` for 
 JSON) as file extension when saving/loading model: ``booster.save_model('model.json')``.
 More details below.
 
-Before we get started, XGBoost is a gradient boosting library with focus on tree model,
+Before we get started, XGBoost is a gradient boosting library with focus on tree models,
 which means inside XGBoost, there are 2 distinct parts:
 
 1. The model consisting of trees and
@@ -107,23 +107,34 @@ not be accessible in later versions of XGBoost.**
 Custom objective and metric
 ***************************
 
-XGBoost accepts user provided objective and metric functions as an extension.  These
-functions are not saved in model file as they are language dependent features.  With
-Python, user can pickle the model to include these functions in saved binary.  One
-drawback is, the output from pickle is not a stable serialization format and doesn't work
-on different Python version nor XGBoost version, not to mention different language
-environments.  Another way to workaround this limitation is to provide these functions
-again after the model is loaded. If the customized function is useful, please consider
+XGBoost accepts user provided objective, metric, and callback functions as extensions.
+These functions are not saved in model file as they are language dependent features. With
+Python, user can pickle the model to include these functions in saved binary. One drawback
+is that the output from pickle is not a stable serialization format and doesn't work on
+different Python versions nor XGBoost versions, not to mention different language
+environments. Another way to workaround this limitation is to provide these functions
+again after the model is loaded by separating the serialization between the XGBoost
+built-in model and auxiliary methods. If the customized function is useful, please consider
 making a PR for implementing it inside XGBoost, this way we can have your functions
-working with different language bindings.
+working with different language bindings. See the next section for more about pickling.
 
-******************************************************
-Loading pickled file from different version of XGBoost
-******************************************************
+**********************************
+Loading pickled files or RDS files
+**********************************
 
-As noted, pickled model is neither portable nor stable, but in some cases the pickled
-models are valuable.  One way to restore it in the future is to load it back with that
-specific version of Python and XGBoost, export the model by calling `save_model`.
+- From a different XGBoost version
+
+  As noted, pickled model is neither portable nor stable, but in some cases the pickled
+  models are valuable.  One way to restore it in the future is to load it back with that
+  specific version of Python and XGBoost, and then export the model by calling
+  :py:meth:`xgboost.Booster.save_model` or :py:meth:`xgboost.XGBModel.save_model`.
+
+.. note:: Pickle is not secure
+
+  Only load pickled files from a trusted source. The ``pickle`` Python module is NOT
+  secure. And by extension, ``joblib``, ``cloudpickle`` are also not safe when loading
+  files from unknown sources. See https://docs.python.org/3/library/pickle.html for more
+  information.
 
 A similar procedure may be used to recover the model persisted in an old RDS file. In R,
 you are able to install an older version of XGBoost using the ``remotes`` package:
@@ -133,9 +144,10 @@ you are able to install an older version of XGBoost using the ``remotes`` packag
   library(remotes)
   remotes::install_version("xgboost", "0.90.0.1")  # Install version 0.90.0.1
 
-Once the desired version is installed, you can load the RDS file with ``readRDS`` and recover the
-``xgb.Booster`` object. Then call ``xgb.save`` to export the model using the stable representation.
-Now you should be able to use the model in the latest version of XGBoost.
+Once the desired version is installed, you can load the RDS file with ``readRDS`` and
+recover the ``xgb.Booster`` object. Then call ``xgb.save`` to export the model using the
+stable representation.  Now you should be able to use the model in the latest version of
+XGBoost.
 
 ********************************************************
 Saving and Loading the internal parameters configuration
@@ -266,7 +278,8 @@ numerical and thus has no categories, and the last feature includes two categori
 
 This array stores the sorted indices (`argsort`) of categories across all features,
 segmented by the ``feature_segments``. Given a feature with categories: ``["b", "c",
-"a"]``, the sorted index is ``[2, 0, 1]``.
+"a"]``, the sorted index is ``[2, 0, 1]``. In the current format, string categories
+are ordered lexicographically by unsigned UTF-8 bytes.
 
 - enc
 
@@ -275,18 +288,22 @@ in the same order as the input dataframe. The storage schema depends on whether 
 categories are strings (XGBoost also supports numerical categories, such as integers). For
 string categories, we use a schema similar to the arrow format for a string array. The
 categories of each feature are represented by two arrays, namely ``offsets`` and
-``values``. The format is also similar to a CSR-matrix. The ``values`` field is a
-``uint8`` array storing characters from all category names. Given a feature with three
-categories: ``["bb", "c", "a"]``, the ``values`` field is ``[98, 98, 99, 97]``. Then the
-``offsets`` segments the ``values`` array similar to a CSR pointer: ``[0, 2, 3, 4]``. We
-chose to not store the ``values`` as a JSON string to avoid handling special characters
-and string encoding. The string names are stored exactly as given by the dataframe.
+``utf8_bytes``. The format is also similar to a CSR-matrix. The ``utf8_bytes`` field is a
+``uint8`` array storing the UTF-8 bytes from all category names. Given a feature with three
+categories: ``["bb", "c", "a"]``, the ``utf8_bytes`` field is ``[98, 98, 99, 97]``. Then
+``offsets`` segments the byte array similar to a CSR pointer: ``[0, 2, 3, 4]``. We chose to
+not store the bytes as a JSON string to avoid handling special characters and string
+encoding. The string names are stored exactly as given by the dataframe.
+
 
 As for numerical categories, the ``enc`` contains two keys: ``type`` and ``values``. The
-``type`` field is an integer ID that identifies the type of the categories, such as 64-bit
-integers and 32-bit floating points (note that they are all f32 inside a decision
-tree). The exact mapping between the type to the integer ID is internal but stable. The
-``values`` is an array storing all categories in a feature.
+``type`` field is an integer ID that identifies the integer type of the categories, such
+as signed or unsigned 64-bit integers. Floating-point category index is not supported.
+The exact mapping between the type and the integer ID is internal but stable. The
+``values`` field is an array storing all categories in a feature. Since UBJSON only
+supports unsigned 8-bit integers, wider unsigned values are bit-copied into same-width
+signed storage and recovered according to the ``type`` field. Unsigned 64-bit category
+index (name) must not exceed the signed 64-bit range.
 
 *************
 Brief History

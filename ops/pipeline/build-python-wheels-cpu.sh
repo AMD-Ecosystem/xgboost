@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build Python wheels, CPU variant (no federated learning)
+# Build Python wheels, CPU variant
 
 set -euo pipefail
 
@@ -11,7 +11,7 @@ fi
 
 if [[ "$#" -lt 2 ]]
 then
-  echo "Usage: $0 {manylinux2014,manylinux_2_28} {x86_64,aarch64}"
+  echo "Usage: $0 manylinux_2_28 {x86_64,aarch64}"
   exit 1
 fi
 
@@ -25,7 +25,7 @@ source ops/pipeline/get-image-tag.sh
 WHEEL_TAG="${manylinux_target}_${arch}"
 IMAGE_REPO="xgb-ci.${WHEEL_TAG}"
 IMAGE_URI="${DOCKER_REGISTRY_URL}/${IMAGE_REPO}:${IMAGE_TAG}"
-PYTHON_BIN="/opt/python/cp310-cp310/bin/python"
+PYTHON_BIN="/opt/python/cp312-cp312/bin/python"
 
 echo "--- Build binary wheel for ${WHEEL_TAG} (CPU only)"
 set -x

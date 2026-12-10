@@ -1,5 +1,5 @@
 /**
- * Copyright 2014-2025, XGBoost Contributors
+ * Copyright 2014-2026, XGBoost Contributors
  *
  * @brief interface of objective function used by xgboost.
  * @author Tianqi Chen, Kailong Chen
@@ -17,11 +17,13 @@
 
 #include <cstdint>  // for int32_t
 #include <functional>
-#include <string>  // for string
+#include <set>
+#include <string>   // for string
+#include <utility>  // for move
+#include <vector>   // for vector
 
 namespace xgboost {
 
-class RegTree;
 struct Context;
 
 /** @brief The interface of objective function */
@@ -38,8 +40,9 @@ class ObjFunction : public Configurable {
    * @brief Configure the objective with the specified parameters.
    *
    * @param args arguments to the objective function.
+   * @return Names of parameters consumed by the objective.
    */
-  virtual void Configure(Args const& args) = 0;
+  virtual std::set<std::string> Configure(Args const& args) = 0;
   /**
    * @brief Get gradient over each of predictions, given existing information.
    *
@@ -63,16 +66,31 @@ class ObjFunction : public Configurable {
    *   This is only called when Prediction is called
    *
    * @param [in,out] io_preds prediction values, saves to this vector as well.
+   * @param shape (rows, outputs) shape before transformation.
+   * @return Shape `(rows, transformed_outputs)` of the row-major buffer in io_preds.
+   *         The row count is unchanged; transforms that change the output width must
+   *         return the new width even for zero rows. Singleton axes are retained.
    */
-  virtual void PredTransform(HostDeviceVector<float>*) const {}
+  virtual std::vector<bst_ulong> PredTransform(HostDeviceVector<float>*,
+                                               std::vector<bst_ulong> shape) const {
+    return shape;
+  }
   /**
    * @brief Apply inverse link (activation) function to prediction values
    *
-   *  This is only called when Eval is called, usually it redirect to PredTransform
+   *  This is only called when Eval is called, usually it redirects to PredTransform.
    *
-   * @param [in,out] io_preds prediction values, saves to this vector as well.
+   * @param [in,out] io_preds Prediction values, overwritten with the metric inputs.
+   * @param shape `(rows, outputs)` shape before transformation.
+   * @return Shape `(rows, metric_outputs)` of the row-major buffer in io_preds after
+   *         evaluation transformation, including for empty input. Singleton axes are
+   *         retained. This can differ from PredTransform, e.g. softmax metrics use class
+   *         probabilities instead of class indices.
    */
-  virtual void EvalTransform(HostDeviceVector<float>* io_preds) { this->PredTransform(io_preds); }
+  virtual std::vector<bst_ulong> EvalTransform(HostDeviceVector<float>* io_preds,
+                                               std::vector<bst_ulong> shape) {
+    return this->PredTransform(io_preds, std::move(shape));
+  }
   /**
    * @brief Apply the link function to the intercept.
    *
@@ -87,8 +105,8 @@ class ObjFunction : public Configurable {
   /**
    * @brief Obtain the initial estimation of prediction (intercept).
    *
-   *   The output in `base_score` represents prediction after apply the inverse link function
-   *   (valid prediction instead of raw).
+   *   The output in `base_score` represents prediction after applying the inverse link
+   *   function (valid prediction instead of raw).
    *
    * @param info MetaInfo that contains label.
    * @param base_score Output estimation.
@@ -112,25 +130,6 @@ class ObjFunction : public Configurable {
   [[nodiscard]] Context const* Ctx() const { return this->ctx_; }
 
   /**
-   * @brief Update the leaf values after a tree is built. Needed for objectives with 0
-   *        hessian.
-   *
-   *   Note that the leaf update is not well defined for distributed training as XGBoost
-   *   computes only an average of quantile between workers. This breaks when some leaf
-   *   have no sample assigned in a local worker.
-   *
-   * @param position The leaf index for each rows.
-   * @param info MetaInfo providing labels and weights.
-   * @param learning_rate The learning rate for current iteration.
-   * @param prediction Model prediction after transformation.
-   * @param group_idx The group index for this tree, 0 when it's not multi-target or multi-class.
-   * @param p_tree Tree that needs to be updated.
-   */
-  virtual void UpdateTreeLeaf(HostDeviceVector<bst_node_t> const& /*position*/,
-                              MetaInfo const& /*info*/, float /*learning_rate*/,
-                              HostDeviceVector<float> const& /*prediction*/,
-                              bst_target_t /*group_idx*/, RegTree* /*p_tree*/) const {}
-  /**
    * @brief Create an objective function according to the name.
    *
    * @param name Name of the objective.
@@ -143,9 +142,7 @@ class ObjFunction : public Configurable {
  * \brief Registry entry for objective factory functions.
  */
 struct ObjFunctionReg
-    : public dmlc::FunctionRegEntryBase<ObjFunctionReg,
-                                        std::function<ObjFunction* ()> > {
-};
+    : public dmlc::FunctionRegEntryBase<ObjFunctionReg, std::function<ObjFunction*()> > {};
 
 /*!
  * \brief Macro to register objective function.
@@ -159,9 +156,9 @@ struct ObjFunctionReg
  *   });
  * \endcode
  */
-#define XGBOOST_REGISTER_OBJECTIVE(UniqueId, Name)                      \
-  static DMLC_ATTRIBUTE_UNUSED ::xgboost::ObjFunctionReg &              \
-  __make_ ## ObjFunctionReg ## _ ## UniqueId ## __ =                    \
-      ::dmlc::Registry< ::xgboost::ObjFunctionReg>::Get()->__REGISTER__(Name)
+#define XGBOOST_REGISTER_OBJECTIVE(UniqueId, Name)        \
+  static DMLC_ATTRIBUTE_UNUSED ::xgboost::ObjFunctionReg& \
+      __make_##ObjFunctionReg##_##UniqueId##__ =          \
+          ::dmlc::Registry< ::xgboost::ObjFunctionReg>::Get()->__REGISTER__(Name)
 }  // namespace xgboost
 #endif  // XGBOOST_OBJECTIVE_H_

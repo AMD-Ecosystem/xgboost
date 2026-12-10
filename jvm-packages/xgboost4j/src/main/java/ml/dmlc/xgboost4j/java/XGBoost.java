@@ -35,6 +35,7 @@ public class XGBoost {
   public static final String[] MAXIMIZ_METRICES = {
     "auc", "aucpr", "pre", "pre@", "map", "ndcg",
     "auc@", "aucpr@", "map@", "ndcg@",
+    "ams@", "interval-regression-accuracy",
   };
 
   /**
@@ -563,7 +564,7 @@ public class XGBoost {
         value += tvalue;
       }
       value /= cvMap.get(key).size();
-      aggResult += String.format("\tcv-%s:%f", key, value);
+      aggResult += String.format(Locale.ROOT, "\tcv-%s:%f", key, value);
     }
 
     return aggResult;
